@@ -1,7 +1,10 @@
 mod common;
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
+use std::hint::black_box;
 
 use common::{
     build_tiny_llama_gguf, build_tiny_qwen2_gguf, deterministic_weights, encode_f16, encode_f32,
@@ -16,6 +19,68 @@ use ggufkit::verify::{verify_gguf, VerifyIssue};
 use ggufkit::GgufError;
 use half::f16;
 use tempfile::tempdir;
+
+// ---------------------------------------------------------------------------
+// Thread-local counting GlobalAlloc to prove zero heap allocations on hot paths
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static COUNT_ALLOCS: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct CountingAlloc;
+
+#[global_allocator]
+static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        COUNT_ALLOCS.with(|enabled| {
+            if enabled.get() {
+                ALLOC_CALLS.with(|n| n.set(n.get() + 1));
+            }
+        });
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        COUNT_ALLOCS.with(|enabled| {
+            if enabled.get() {
+                ALLOC_CALLS.with(|n| n.set(n.get() + 1));
+            }
+        });
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        COUNT_ALLOCS.with(|enabled| {
+            if enabled.get() {
+                ALLOC_CALLS.with(|n| n.set(n.get() + 1));
+            }
+        });
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+fn measure_allocs<F: FnOnce() -> R, R>(f: F) -> (usize, R) {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            COUNT_ALLOCS.with(|enabled| enabled.set(false));
+        }
+    }
+    ALLOC_CALLS.with(|n| n.set(0));
+    COUNT_ALLOCS.with(|enabled| enabled.set(true));
+    let _guard = ResetGuard;
+    let out = f();
+    let count = ALLOC_CALLS.with(Cell::get);
+    (count, out)
+}
 
 // ---------------------------------------------------------------------------
 // Standalone naive f64 reference transformer (no KV-cache, independent of crate ops/quant)
@@ -1072,4 +1137,508 @@ fn model_loading_and_forward_reject_hostile_and_mismatched_inputs_without_panic(
         KvCache::from_config(&cfg, usize::MAX),
         Err(GgufError::BoundsOverflow(_))
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Global allocator proof of strictly zero heap allocations on hot paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hot_loop_forward_kv_reset_and_sampler_perform_zero_heap_allocations() {
+    // Sanity check: confirm CountingAlloc genuinely detects heap allocations on this thread.
+    let (probe_allocs, boxed) = measure_allocs(|| black_box(Box::new([1u8; 64])));
+    drop(boxed);
+    assert!(
+        probe_allocs >= 1,
+        "CountingAlloc must detect deliberate heap allocations, got {probe_allocs}"
+    );
+
+    // 6a. LlamaModel::forward + KvCache::clear/reset across all 5 quantization formats (Llama & Qwen2)
+    for quant in [
+        GgmlType::F32,
+        GgmlType::F16,
+        GgmlType::Q8_0,
+        GgmlType::Q4_0,
+        GgmlType::Q4_K,
+    ] {
+        let gguf = GgufFile::from_bytes(build_tiny_llama_gguf(quant, false)).unwrap();
+        let model = LlamaModel::from_gguf(&gguf).unwrap();
+        let mut kv = model.new_kv_cache(16).unwrap();
+        let mut scratch = model.new_scratch(16).unwrap();
+
+        let (allocs, ()) = measure_allocs(|| {
+            for pos in 0..8 {
+                let logits = model.forward(pos % 32, pos, &mut kv, &mut scratch).unwrap();
+                black_box(logits);
+            }
+            kv.clear();
+            kv.reset();
+        });
+        assert_eq!(
+            allocs, 0,
+            "LlamaModel::forward ({quant}) and KvCache::clear/reset allocated {allocs} times"
+        );
+    }
+
+    // 6b. Wide-head Qwen2 (head_dim=80 > 64 multi-strip attention + QKV biases + tied output)
+    let wide_gguf =
+        GgufFile::from_bytes(build_rich_qwen2_fixture(GgmlType::F32, Some(80), true)).unwrap();
+    let wide_model = LlamaModel::from_gguf(&wide_gguf).unwrap();
+    let mut wide_kv = wide_model.new_kv_cache(16).unwrap();
+    let mut wide_scratch = wide_model.new_scratch(16).unwrap();
+    let (wide_allocs, ()) = measure_allocs(|| {
+        for pos in 0..8 {
+            let logits = wide_model
+                .forward(pos % 32, pos, &mut wide_kv, &mut wide_scratch)
+                .unwrap();
+            black_box(logits);
+        }
+    });
+    assert_eq!(
+        wide_allocs, 0,
+        "Wide-head Qwen2 forward pass allocated {wide_allocs} times"
+    );
+
+    // 6c. Sampler::with_capacity performs zero allocations from the very first call,
+    // and Sampler::new performs zero allocations in steady state.
+    let logits = [0.2_f32, 1.5, -0.3, 2.1, 0.8, -1.2, 1.9, 0.0];
+    let history = [0usize, 1, 3, 1, 5, 7, 2, 3];
+    let cfg = SamplerConfig {
+        temp: 0.8,
+        top_k: 5,
+        top_p: 0.9,
+        repeat_penalty: 1.15,
+        repeat_last_n: 16,
+        seed: 42,
+    };
+
+    let mut prealloc_sampler = Sampler::with_capacity(cfg.clone(), logits.len()).unwrap();
+    let (first_call_allocs, ()) = measure_allocs(|| {
+        for _ in 0..32 {
+            let tok = prealloc_sampler.sample(&logits, &history).unwrap();
+            black_box(tok);
+        }
+    });
+    assert_eq!(
+        first_call_allocs, 0,
+        "Sampler::with_capacity allocated {first_call_allocs} times"
+    );
+
+    let mut lazy_sampler = Sampler::new(cfg).unwrap();
+    // Warm up internal buffers with full window length.
+    let _ = lazy_sampler.sample(&logits, &[0; 16]).unwrap();
+    let (steady_allocs, ()) = measure_allocs(|| {
+        for _ in 0..32 {
+            let tok = lazy_sampler.sample(&logits, &history).unwrap();
+            black_box(tok);
+        }
+    });
+    assert_eq!(
+        steady_allocs, 0,
+        "Sampler::new steady-state sampling allocated {steady_allocs} times"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Long context, MHA defaults, RoPE sensitivity, overwrite pos, & adversarial weights
+// ---------------------------------------------------------------------------
+
+#[test]
+fn long_context_overwrite_pos_mha_defaults_and_adversarial_weights() {
+    // Build a 1-layer Llama MHA fixture omitting head_count_kv and rope.freq_base (exercising
+    // defaults) while setting llama.rope.dimension_count == head_dim.
+    let n_embd: u64 = 16;
+    let n_heads: u32 = 4;
+    let head_dim: u64 = 4;
+    let ffn_dim: u64 = 32;
+    let vocab_size: u64 = 16;
+    let mut seed = 700u64;
+    let next_w = |seed: &mut u64, len: usize, scale: f32| {
+        *seed += 1;
+        deterministic_weights(len, *seed, scale)
+    };
+    let next_norm = |seed: &mut u64, len: usize| -> Vec<f32> {
+        *seed += 1;
+        deterministic_weights(len, *seed, 0.3)
+            .into_iter()
+            .map(|v| 1.0 + v)
+            .collect()
+    };
+
+    let mha_bytes = SyntheticGgufBuilder::new()
+        .add_kv("general.architecture", GgufValue::String("llama".into()))
+        .add_kv("llama.block_count", GgufValue::Uint32(1))
+        .add_kv("llama.embedding_length", GgufValue::Uint32(n_embd as u32))
+        .add_kv(
+            "llama.feed_forward_length",
+            GgufValue::Uint32(ffn_dim as u32),
+        )
+        .add_kv("llama.attention.head_count", GgufValue::Uint32(n_heads))
+        .add_kv(
+            "llama.rope.dimension_count",
+            GgufValue::Uint32(head_dim as u32),
+        )
+        .add_kv(
+            "llama.attention.layer_norm_rms_epsilon",
+            GgufValue::Float32(1e-5),
+        )
+        .add_kv("llama.context_length", GgufValue::Uint32(128))
+        .add_tensor_raw(
+            "token_embd.weight",
+            vec![n_embd, vocab_size],
+            GgmlType::F32,
+            encode_f32(&next_w(&mut seed, (n_embd * vocab_size) as usize, 0.2)),
+        )
+        .add_tensor_raw(
+            "output_norm.weight",
+            vec![n_embd],
+            GgmlType::F32,
+            encode_f32(&next_norm(&mut seed, n_embd as usize)),
+        )
+        .add_tensor_raw(
+            "output.weight",
+            vec![n_embd, vocab_size],
+            GgmlType::F32,
+            encode_f32(&next_w(&mut seed, (n_embd * vocab_size) as usize, 0.2)),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_norm.weight",
+            vec![n_embd],
+            GgmlType::F32,
+            encode_f32(&next_norm(&mut seed, n_embd as usize)),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_q.weight",
+            vec![n_embd, n_embd],
+            GgmlType::F32,
+            encode_f32(&next_w(&mut seed, (n_embd * n_embd) as usize, 0.15)),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_k.weight",
+            vec![n_embd, n_embd],
+            GgmlType::F32,
+            encode_f32(&next_w(&mut seed, (n_embd * n_embd) as usize, 0.15)),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_v.weight",
+            vec![n_embd, n_embd],
+            GgmlType::F32,
+            encode_f32(&next_w(&mut seed, (n_embd * n_embd) as usize, 0.15)),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_output.weight",
+            vec![n_embd, n_embd],
+            GgmlType::F32,
+            encode_f32(&next_w(&mut seed, (n_embd * n_embd) as usize, 0.15)),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_norm.weight",
+            vec![n_embd],
+            GgmlType::F32,
+            encode_f32(&next_norm(&mut seed, n_embd as usize)),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_gate.weight",
+            vec![n_embd, ffn_dim],
+            GgmlType::F32,
+            encode_f32(&next_w(&mut seed, (n_embd * ffn_dim) as usize, 0.15)),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_up.weight",
+            vec![n_embd, ffn_dim],
+            GgmlType::F32,
+            encode_f32(&next_w(&mut seed, (n_embd * ffn_dim) as usize, 0.15)),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_down.weight",
+            vec![ffn_dim, n_embd],
+            GgmlType::F32,
+            encode_f32(&next_w(&mut seed, (ffn_dim * n_embd) as usize, 0.15)),
+        )
+        .build_bytes();
+
+    let gguf = GgufFile::from_bytes(mha_bytes).unwrap();
+    let model = LlamaModel::from_gguf(&gguf).unwrap();
+    assert_eq!(model.config().n_kv_heads, 4);
+    assert_eq!(model.config().rope_freq_base, 10_000.0);
+    assert_eq!(model.config().rope_mode, RopeMode::Interleaved);
+
+    // 7a. 128-token sequence matches full no-cache f64 reference at every position.
+    let long_prompt: Vec<usize> = (0..128).map(|i| (i * 7 + 3) % 16).collect();
+    let ref_logits = reference_forward_f64(&gguf, &long_prompt, None);
+    let mut kv = model.new_kv_cache(128).unwrap();
+    let mut scratch = model.new_scratch(128).unwrap();
+    let mut last_actual = Vec::new();
+    for (pos, &tok) in long_prompt.iter().enumerate() {
+        let logits = model.forward(tok, pos, &mut kv, &mut scratch).unwrap();
+        let err = max_abs_diff(logits, &ref_logits[pos]);
+        assert!(
+            err < 1e-4,
+            "Long-context Llama MHA pos={pos}: max abs diff {err:.3e} >= 1e-4"
+        );
+        if pos == long_prompt.len() - 1 {
+            last_actual = logits.to_vec();
+        }
+    }
+
+    // 7b. Llama Interleaved RoPE genuinely diverges from HalfSplit RoPE.
+    let wrong_rope_ref = reference_forward_f64(&gguf, &long_prompt, Some(RopeMode::HalfSplit));
+    let rope_diff = max_abs_diff(&last_actual, &wrong_rope_ref[long_prompt.len() - 1]);
+    assert!(
+        rope_diff > 1e-4,
+        "Expected Llama Interleaved vs HalfSplit RoPE to diverge, got {rope_diff:.3e}"
+    );
+
+    // 7c. Non-monotonic overwrite at pos=3 matches a fresh cache run on the overwritten prefix.
+    let alt_prefix = [long_prompt[0], long_prompt[1], long_prompt[2], 15usize];
+    let overwritten = model
+        .forward(alt_prefix[3], 3, &mut kv, &mut scratch)
+        .unwrap()
+        .to_vec();
+    let mut fresh_kv = model.new_kv_cache(16).unwrap();
+    let mut fresh_scratch = model.new_scratch(16).unwrap();
+    let mut fresh_logits = Vec::new();
+    for (pos, &tok) in alt_prefix.iter().enumerate() {
+        fresh_logits = model
+            .forward(tok, pos, &mut fresh_kv, &mut fresh_scratch)
+            .unwrap()
+            .to_vec();
+    }
+    assert_eq!(overwritten, fresh_logits);
+
+    // 7d. Zero rms_norm_eps with all-zero embeddings stays finite 0.0 (no NaN or panic).
+    let zero_eps_bytes = SyntheticGgufBuilder::new()
+        .add_kv("general.architecture", GgufValue::String("llama".into()))
+        .add_kv("llama.block_count", GgufValue::Uint32(1))
+        .add_kv("llama.embedding_length", GgufValue::Uint32(4))
+        .add_kv("llama.feed_forward_length", GgufValue::Uint32(8))
+        .add_kv("llama.attention.head_count", GgufValue::Uint32(2))
+        .add_kv(
+            "llama.attention.layer_norm_rms_epsilon",
+            GgufValue::Float32(0.0),
+        )
+        .add_kv("llama.context_length", GgufValue::Uint32(8))
+        .add_tensor_raw(
+            "token_embd.weight",
+            vec![4, 4],
+            GgmlType::F32,
+            encode_f32(&[0.0; 16]),
+        )
+        .add_tensor_raw(
+            "output_norm.weight",
+            vec![4],
+            GgmlType::F32,
+            encode_f32(&[1.0; 4]),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_norm.weight",
+            vec![4],
+            GgmlType::F32,
+            encode_f32(&[1.0; 4]),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_q.weight",
+            vec![4, 4],
+            GgmlType::F32,
+            encode_f32(&[0.5; 16]),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_k.weight",
+            vec![4, 4],
+            GgmlType::F32,
+            encode_f32(&[0.5; 16]),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_v.weight",
+            vec![4, 4],
+            GgmlType::F32,
+            encode_f32(&[0.5; 16]),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_output.weight",
+            vec![4, 4],
+            GgmlType::F32,
+            encode_f32(&[0.5; 16]),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_norm.weight",
+            vec![4],
+            GgmlType::F32,
+            encode_f32(&[1.0; 4]),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_gate.weight",
+            vec![4, 8],
+            GgmlType::F32,
+            encode_f32(&[0.5; 32]),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_up.weight",
+            vec![4, 8],
+            GgmlType::F32,
+            encode_f32(&[0.5; 32]),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_down.weight",
+            vec![8, 4],
+            GgmlType::F32,
+            encode_f32(&[0.5; 32]),
+        )
+        .build_bytes();
+    let zero_gguf = GgufFile::from_bytes(zero_eps_bytes).unwrap();
+    let zero_model = LlamaModel::from_gguf(&zero_gguf).unwrap();
+    let mut zkv = zero_model.new_kv_cache(4).unwrap();
+    let mut zscratch = zero_model.new_scratch(4).unwrap();
+    let zlogits = zero_model.forward(0, 0, &mut zkv, &mut zscratch).unwrap();
+    assert_eq!(zlogits, &[0.0; 4]);
+
+    // 7e. Adversarial NaN / Inf weights inside GGUF F32/F16 tensors never panic.
+    let nan_bytes = SyntheticGgufBuilder::new()
+        .add_kv("general.architecture", GgufValue::String("llama".into()))
+        .add_kv("llama.block_count", GgufValue::Uint32(1))
+        .add_kv("llama.embedding_length", GgufValue::Uint32(4))
+        .add_kv("llama.feed_forward_length", GgufValue::Uint32(8))
+        .add_kv("llama.attention.head_count", GgufValue::Uint32(2))
+        .add_kv(
+            "llama.attention.layer_norm_rms_epsilon",
+            GgufValue::Float32(1e-5),
+        )
+        .add_kv("llama.context_length", GgufValue::Uint32(8))
+        .add_tensor_raw(
+            "token_embd.weight",
+            vec![4, 4],
+            GgmlType::F32,
+            encode_f32(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0].repeat(4)),
+        )
+        .add_tensor_raw(
+            "output_norm.weight",
+            vec![4],
+            GgmlType::F16,
+            encode_f16(&[f32::NAN, 1.0, f32::INFINITY, 1.0]),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_norm.weight",
+            vec![4],
+            GgmlType::F32,
+            encode_f32(&[1.0; 4]),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_q.weight",
+            vec![4, 4],
+            GgmlType::F16,
+            encode_f16(&[f32::INFINITY; 16]),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_k.weight",
+            vec![4, 4],
+            GgmlType::F32,
+            encode_f32(&[f32::NAN; 16]),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_v.weight",
+            vec![4, 4],
+            GgmlType::F32,
+            encode_f32(&[1.0; 16]),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_output.weight",
+            vec![4, 4],
+            GgmlType::F32,
+            encode_f32(&[1.0; 16]),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_norm.weight",
+            vec![4],
+            GgmlType::F32,
+            encode_f32(&[1.0; 4]),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_gate.weight",
+            vec![4, 8],
+            GgmlType::F32,
+            encode_f32(&[1.0; 32]),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_up.weight",
+            vec![4, 8],
+            GgmlType::F32,
+            encode_f32(&[1.0; 32]),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_down.weight",
+            vec![8, 4],
+            GgmlType::F32,
+            encode_f32(&[1.0; 32]),
+        )
+        .build_bytes();
+    let nan_gguf = GgufFile::from_bytes(nan_bytes).unwrap();
+    let nan_model = LlamaModel::from_gguf(&nan_gguf).unwrap();
+    let mut nkv = nan_model.new_kv_cache(4).unwrap();
+    let mut nscratch = nan_model.new_scratch(4).unwrap();
+    let nlogits = nan_model.forward(0, 0, &mut nkv, &mut nscratch).unwrap();
+    assert_eq!(nlogits.len(), 4);
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: Sampler chi-squared categorical goodness-of-fit and tail exclusion stress
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sampler_matches_exact_categorical_distribution_and_excludes_impossible_tail() {
+    let target_probs = [0.50_f64, 0.30, 0.15, 0.05];
+    let logits: Vec<f32> = target_probs.iter().map(|&p| p.ln() as f32).collect();
+    let mut sampler = Sampler::with_capacity(
+        SamplerConfig {
+            temp: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            repeat_penalty: 1.0,
+            repeat_last_n: 0,
+            seed: 2026_1227,
+        },
+        logits.len(),
+    )
+    .unwrap();
+
+    let draws = 20_000usize;
+    let mut counts = [0usize; 4];
+    for _ in 0..draws {
+        counts[sampler.sample(&logits, &[]).unwrap()] += 1;
+    }
+
+    // Pearson's chi-squared statistic with df = 3 (99.9% critical value is 16.266).
+    let mut chi_sq = 0.0_f64;
+    for (obs, &p) in counts.iter().zip(target_probs.iter()) {
+        let expected = p * (draws as f64);
+        let diff = (*obs as f64) - expected;
+        chi_sq += (diff * diff) / expected;
+    }
+    assert!(
+        chi_sq < 16.266,
+        "Chi-squared goodness-of-fit failed: chi_sq={chi_sq:.3}, counts={counts:?}"
+    );
+
+    // Long-tail CDF rounding stress with trailing -inf and NaN: -inf/NaN must never be emitted.
+    let mut tail_logits = Vec::with_capacity(2003);
+    tail_logits.push(0.0_f32);
+    tail_logits.extend(std::iter::repeat_n(-36.73_f32, 2000));
+    tail_logits.push(f32::NEG_INFINITY);
+    tail_logits.push(f32::NAN);
+
+    let mut tail_sampler = Sampler::new(SamplerConfig {
+        temp: 1.0,
+        top_k: 0,
+        top_p: 1.0,
+        repeat_penalty: 1.0,
+        repeat_last_n: 0,
+        seed: 99,
+    })
+    .unwrap();
+    for _ in 0..256 {
+        let tok = tail_sampler.sample(&tail_logits, &[]).unwrap();
+        assert!(
+            tok < 2001,
+            "Impossible -inf/NaN token {tok} was sampled from long-tail logits"
+        );
+    }
 }
