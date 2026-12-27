@@ -4,6 +4,7 @@ pub mod cli;
 pub mod error;
 pub mod fit;
 pub mod gguf;
+pub mod model;
 pub mod ops;
 pub mod quant;
 pub mod tui;
