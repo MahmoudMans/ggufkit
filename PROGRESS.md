@@ -3,13 +3,13 @@
 Single status tracker for `ggufkit` across Bootstrap, Milestones M1–M7 (per `SPEC.md` Section 7), and Hardening Rounds 1–5.
 
 ## Phase 0 — Bootstrap & Guardrails
-- [ ] `SPEC.md` saved verbatim
-- [ ] `AGENTS.md` and `GEMINI.md` autonomous rules
-- [ ] `DECISIONS.md` and `PROGRESS.md` tracking docs
-- [ ] `Cargo.toml` matching `SPEC.md` blueprint (`edition = "2021"`, `license = "MIT OR Apache-2.0"`, dependencies, `[[bench]]`)
-- [ ] `.gitignore` updated (`*.gguf`, `.DS_Store`, `*.profraw`)
-- [ ] Crate skeleton (`src/lib.rs`, `src/main.rs`, `src/cli.rs`, `src/error.rs`, `benches/kernels_bench.rs`)
-- [ ] Quality gates passing (`cargo fetch`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo bench --no-run`)
+- [x] `SPEC.md` saved verbatim
+- [x] `AGENTS.md` and `GEMINI.md` autonomous rules
+- [x] `DECISIONS.md` and `PROGRESS.md` tracking docs
+- [x] `Cargo.toml` matching `SPEC.md` blueprint (`edition = "2021"`, `license = "MIT OR Apache-2.0"`, dependencies, `[[bench]]`)
+- [x] `.gitignore` updated (`*.gguf`, `.DS_Store`, `*.profraw`)
+- [x] Crate skeleton (`src/lib.rs`, `src/main.rs`, `src/cli.rs`, `src/error.rs`, `benches/kernels_bench.rs`)
+- [x] Quality gates passing (`cargo fetch`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo bench --no-run`)
 
 ## Milestones (M1–M7)
 - [ ] **M1 — Zero-Copy GGUF v2/v3 Parser**: `gguf/{header,value,tensor,reader}.rs`, `tests/synthetic_gguf.rs` test helper. Parses synthetic `.gguf` and real `.gguf` headers instantaneously; rejects invalid magic/version/overflow counts cleanly.

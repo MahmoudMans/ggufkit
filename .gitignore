@@ -1,1 +1,4 @@
 /target
+*.gguf
+.DS_Store
+*.profraw
