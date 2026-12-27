@@ -267,7 +267,8 @@ pub fn execute_run(
 
     let mut kv_cache = model.new_kv_cache(effective_ctx)?;
     let mut scratch = model.new_scratch(effective_ctx)?;
-    let mut sampler = Sampler::with_capacity(sampler_cfg, model.config().vocab_size)?;
+    let active_vocab = model.config().vocab_size.min(tokenizer.vocab_size());
+    let mut sampler = Sampler::with_capacity(sampler_cfg, active_vocab)?;
 
     let thread_pool = match options.threads {
         Some(num_threads) => Some(
@@ -333,7 +334,7 @@ pub fn execute_run(
                 break;
             }
 
-            let next_token = sampler.sample(&scratch.logits, &recent_tokens)?;
+            let next_token = sampler.sample(&scratch.logits[..active_vocab], &recent_tokens)?;
             if tokenizer.eos_token_id() == Some(next_token) {
                 stop_reason = StopReason::Eos;
                 break;
