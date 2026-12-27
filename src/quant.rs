@@ -1,0 +1,787 @@
+//! Exact GGML quantization layouts, dequantization kernels, fused dot products,
+//! and zero-copy [`QuantTensorRef`] tensor views.
+//!
+//! Supported inference formats:
+//! - [`GgmlType::F32`] — 1 element / 4 bytes (little-endian IEEE 754 `f32`)
+//! - [`GgmlType::F16`] — 1 element / 2 bytes (little-endian IEEE 754 `f16`)
+//! - [`GgmlType::Q8_0`] — 32 elements / 34 bytes (`[d: f16][qs: [i8; 32]]`)
+//! - [`GgmlType::Q4_0`] — 32 elements / 18 bytes (`[d: f16][qs: [u8; 16]]`, split-nibble layout)
+
+use half::f16;
+
+use crate::error::{GgufError, Result};
+use crate::gguf::{GgmlType, GgufFile, TensorInfo};
+
+/// Block element count for `Q8_0`.
+pub const QK8_0: usize = 32;
+/// Encoded block byte size for `Q8_0` (`2`-byte `f16` scale + `32` `i8` quants).
+pub const Q8_0_BLOCK_BYTES: usize = 34;
+
+/// Block element count for `Q4_0`.
+pub const QK4_0: usize = 32;
+/// Encoded block byte size for `Q4_0` (`2`-byte `f16` scale + `16` packed nibble bytes).
+pub const Q4_0_BLOCK_BYTES: usize = 18;
+
+/// Internal validated quantization format tag for panic-free dispatch inside [`QuantTensorRef`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SupportedQuant {
+    F32,
+    F16,
+    Q8_0,
+    Q4_0,
+}
+
+impl SupportedQuant {
+    fn try_from_ggml(ggml_type: GgmlType) -> Result<Self> {
+        match ggml_type {
+            GgmlType::F32 => Ok(Self::F32),
+            GgmlType::F16 => Ok(Self::F16),
+            GgmlType::Q8_0 => Ok(Self::Q8_0),
+            GgmlType::Q4_0 => Ok(Self::Q4_0),
+            other => Err(GgufError::UnsupportedQuantType(other.to_string())),
+        }
+    }
+
+    const fn ggml_type(self) -> GgmlType {
+        match self {
+            Self::F32 => GgmlType::F32,
+            Self::F16 => GgmlType::F16,
+            Self::Q8_0 => GgmlType::Q8_0,
+            Self::Q4_0 => GgmlType::Q4_0,
+        }
+    }
+}
+
+/// Returns `true` if `ggml_type` has an implemented inference dequant/dot kernel.
+pub const fn is_supported_quant(ggml_type: GgmlType) -> bool {
+    matches!(
+        ggml_type,
+        GgmlType::F32 | GgmlType::F16 | GgmlType::Q8_0 | GgmlType::Q4_0
+    )
+}
+
+/// Computes the exact encoded byte length of one row of `ne0` elements in `ggml_type`.
+///
+/// Validates that `ne0` is divisible by `ggml_type.block_elems()` and checks for overflow.
+pub fn row_byte_size(ggml_type: GgmlType, ne0: usize) -> Result<usize> {
+    let (block_elems, block_bytes) = ggml_type.block_info();
+    if !ne0.is_multiple_of(block_elems) {
+        return Err(GgufError::TensorBlockAlignment {
+            name: "<row>".to_string(),
+            elements: ne0 as u64,
+            block_elems,
+            ggml_type: ggml_type.to_string(),
+        });
+    }
+    let n_blocks = ne0 / block_elems;
+    n_blocks.checked_mul(block_bytes).ok_or_else(|| {
+        GgufError::BoundsOverflow(format!(
+            "row byte size overflows usize ({n_blocks} blocks x {block_bytes} bytes)"
+        ))
+    })
+}
+
+/// Zero-copy view of a 1D or 2D quantized tensor stored in an mmap or byte slice.
+///
+/// Follows GGML dimension ordering:
+/// - `ne0` is the inner-most dimension (row width / input features `in_dim`).
+/// - `ne1` is the outer dimension (row count / output features `out_dim`; `1` for 1D tensors).
+///
+/// All invariants (supported quantization format, positive dimensions, row block alignment,
+/// and exact byte length) are validated at construction time so inner-loop operations
+/// perform zero heap allocations and cannot encounter malformed layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuantTensorRef<'a> {
+    data: &'a [u8],
+    format: SupportedQuant,
+    ne0: usize,
+    ne1: usize,
+    row_bytes: usize,
+}
+
+impl<'a> QuantTensorRef<'a> {
+    /// Creates a validated zero-copy quantized tensor reference over `data`.
+    pub fn new(data: &'a [u8], ggml_type: GgmlType, ne0: usize, ne1: usize) -> Result<Self> {
+        Self::new_named("<tensor>", data, ggml_type, ne0, ne1)
+    }
+
+    /// Creates a validated zero-copy tensor reference by looking up `name` in a [`GgufFile`].
+    ///
+    /// Accepts 1D (`[ne0]`, mapped to `ne1 = 1`) and 2D (`[ne0, ne1]`) tensors.
+    pub fn from_gguf(file: &'a GgufFile, name: &str) -> Result<Self> {
+        let info = file
+            .tensor_by_name(name)
+            .ok_or_else(|| GgufError::MissingTensor(name.to_string()))?;
+        Self::from_tensor_info(file, info)
+    }
+
+    /// Creates a validated zero-copy tensor reference from a [`TensorInfo`] inside `file`.
+    pub fn from_tensor_info(file: &'a GgufFile, info: &TensorInfo) -> Result<Self> {
+        let (ne0_u64, ne1_u64) = match info.dims.as_slice() {
+            [d0] => (*d0, 1u64),
+            [d0, d1] => (*d0, *d1),
+            dims => {
+                return Err(GgufError::InvalidTensorDimensions {
+                    name: info.name.clone(),
+                    reason: format!("expected 1D or 2D tensor, got {}D ({dims:?})", dims.len()),
+                });
+            }
+        };
+        let ne0 = usize::try_from(ne0_u64).map_err(|_| {
+            GgufError::BoundsOverflow(format!(
+                "tensor '{}' ne0={ne0_u64} exceeds usize::MAX",
+                info.name
+            ))
+        })?;
+        let ne1 = usize::try_from(ne1_u64).map_err(|_| {
+            GgufError::BoundsOverflow(format!(
+                "tensor '{}' ne1={ne1_u64} exceeds usize::MAX",
+                info.name
+            ))
+        })?;
+        let data = file.tensor_data(info)?;
+        Self::new_named(&info.name, data, info.ggml_type, ne0, ne1)
+    }
+
+    fn new_named(
+        name: &str,
+        data: &'a [u8],
+        ggml_type: GgmlType,
+        ne0: usize,
+        ne1: usize,
+    ) -> Result<Self> {
+        let format = SupportedQuant::try_from_ggml(ggml_type)?;
+        if ne0 == 0 || ne1 == 0 {
+            return Err(GgufError::InvalidTensorDimensions {
+                name: name.to_string(),
+                reason: format!("dimensions must be non-zero, got [{ne0}, {ne1}]"),
+            });
+        }
+
+        let (block_elems, block_bytes) = ggml_type.block_info();
+        if !ne0.is_multiple_of(block_elems) {
+            return Err(GgufError::TensorBlockAlignment {
+                name: name.to_string(),
+                elements: ne0 as u64,
+                block_elems,
+                ggml_type: ggml_type.to_string(),
+            });
+        }
+        let n_blocks_per_row = ne0 / block_elems;
+        let row_bytes = n_blocks_per_row.checked_mul(block_bytes).ok_or_else(|| {
+            GgufError::BoundsOverflow(format!(
+                "tensor '{name}' row byte size overflows usize ({n_blocks_per_row} x {block_bytes})"
+            ))
+        })?;
+        let expected_bytes = row_bytes.checked_mul(ne1).ok_or_else(|| {
+            GgufError::BoundsOverflow(format!(
+                "tensor '{name}' total byte size overflows usize ({row_bytes} x {ne1})"
+            ))
+        })?;
+        if data.len() != expected_bytes {
+            return Err(GgufError::ShapeMismatch {
+                name: name.to_string(),
+                expected: format!("{expected_bytes} bytes for [{ne0}, {ne1}] {ggml_type}"),
+                actual: format!("{} bytes", data.len()),
+            });
+        }
+
+        Ok(Self {
+            data,
+            format,
+            ne0,
+            ne1,
+            row_bytes,
+        })
+    }
+
+    /// Underlying zero-copy payload bytes.
+    pub const fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// GGML quantization type of this tensor.
+    pub const fn ggml_type(&self) -> GgmlType {
+        self.format.ggml_type()
+    }
+
+    /// Inner-most dimension (elements per row / input features).
+    pub const fn ne0(&self) -> usize {
+        self.ne0
+    }
+
+    /// Outer dimension (number of rows / output features; `1` for 1D tensors).
+    pub const fn ne1(&self) -> usize {
+        self.ne1
+    }
+
+    /// Encoded byte stride of a single row of `ne0` elements.
+    pub const fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    /// Returns the raw encoded byte slice for row `row`.
+    pub fn row_data(&self, row: usize) -> Result<&'a [u8]> {
+        if row >= self.ne1 {
+            return Err(GgufError::InvalidArgument(format!(
+                "row index {row} out of bounds for ne1={}",
+                self.ne1
+            )));
+        }
+        Ok(self.row_slice(row))
+    }
+
+    /// Dequantizes row `row` directly into `dst` (length must equal `self.ne0()`).
+    pub fn dequantize_row(&self, row: usize, dst: &mut [f32]) -> Result<()> {
+        if dst.len() != self.ne0 {
+            return Err(GgufError::InvalidArgument(format!(
+                "destination row length {} does not match ne0={}",
+                dst.len(),
+                self.ne0
+            )));
+        }
+        let src = self.row_data(row)?;
+        match self.format {
+            SupportedQuant::F32 => dequantize_row_f32(src, dst),
+            SupportedQuant::F16 => dequantize_row_f16(src, dst),
+            SupportedQuant::Q8_0 => dequantize_row_q8_0(src, dst),
+            SupportedQuant::Q4_0 => dequantize_row_q4_0(src, dst),
+        }
+        Ok(())
+    }
+
+    /// Computes the fused quantized dot product between row `row` and `x`.
+    pub fn vec_dot_row(&self, row: usize, x: &[f32]) -> Result<f32> {
+        if x.len() != self.ne0 {
+            return Err(GgufError::InvalidArgument(format!(
+                "input vector length {} does not match ne0={}",
+                x.len(),
+                self.ne0
+            )));
+        }
+        let src = self.row_data(row)?;
+        Ok(self.vec_dot_slice(src, x))
+    }
+
+    #[inline]
+    fn row_slice(&self, row: usize) -> &'a [u8] {
+        let start = row * self.row_bytes;
+        &self.data[start..start + self.row_bytes]
+    }
+
+    #[inline]
+    fn vec_dot_slice(&self, weights_row: &[u8], x: &[f32]) -> f32 {
+        match self.format {
+            SupportedQuant::F32 => vec_dot_f32(weights_row, x),
+            SupportedQuant::F16 => vec_dot_f16(weights_row, x),
+            SupportedQuant::Q8_0 => vec_dot_q8_0(weights_row, x),
+            SupportedQuant::Q4_0 => vec_dot_q4_0(weights_row, x),
+        }
+    }
+}
+
+/// Validates and dispatches row dequantization for any supported [`GgmlType`].
+pub fn dequantize_row(ggml_type: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let format = SupportedQuant::try_from_ggml(ggml_type)?;
+    let expected = row_byte_size(ggml_type, dst.len())?;
+    if src.len() != expected {
+        return Err(GgufError::InvalidArgument(format!(
+            "dequantize_row({ggml_type}): expected {expected} source bytes for {} elements, got {}",
+            dst.len(),
+            src.len()
+        )));
+    }
+    match format {
+        SupportedQuant::F32 => dequantize_row_f32(src, dst),
+        SupportedQuant::F16 => dequantize_row_f16(src, dst),
+        SupportedQuant::Q8_0 => dequantize_row_q8_0(src, dst),
+        SupportedQuant::Q4_0 => dequantize_row_q4_0(src, dst),
+    }
+    Ok(())
+}
+
+/// Validates and dispatches a fused row dot product for any supported [`GgmlType`].
+pub fn vec_dot(ggml_type: GgmlType, weights_row: &[u8], x: &[f32]) -> Result<f32> {
+    let format = SupportedQuant::try_from_ggml(ggml_type)?;
+    let expected = row_byte_size(ggml_type, x.len())?;
+    if weights_row.len() != expected {
+        return Err(GgufError::InvalidArgument(format!(
+            "vec_dot({ggml_type}): expected {expected} weight bytes for {} elements, got {}",
+            x.len(),
+            weights_row.len()
+        )));
+    }
+    Ok(match format {
+        SupportedQuant::F32 => vec_dot_f32(weights_row, x),
+        SupportedQuant::F16 => vec_dot_f16(weights_row, x),
+        SupportedQuant::Q8_0 => vec_dot_q8_0(weights_row, x),
+        SupportedQuant::Q4_0 => vec_dot_q4_0(weights_row, x),
+    })
+}
+
+/// Dequantizes a row of little-endian IEEE 754 `F32` values into `dst`.
+pub fn dequantize_row_f32(src: &[u8], dst: &mut [f32]) {
+    assert_eq!(
+        src.len(),
+        dst.len() * 4,
+        "F32 src byte length ({}) must equal dst.len() * 4 ({})",
+        src.len(),
+        dst.len() * 4
+    );
+    let (chunks, rem) = src.as_chunks::<4>();
+    debug_assert!(rem.is_empty());
+    for (bytes, out) in chunks.iter().zip(dst.iter_mut()) {
+        *out = f32::from_le_bytes(*bytes);
+    }
+}
+
+/// Computes the dot product between a little-endian `F32` weight row and `x`.
+pub fn vec_dot_f32(weights_row: &[u8], x: &[f32]) -> f32 {
+    assert_eq!(
+        weights_row.len(),
+        x.len() * 4,
+        "F32 weights_row byte length ({}) must equal x.len() * 4 ({})",
+        weights_row.len(),
+        x.len() * 4
+    );
+    let mut sum = 0.0_f64;
+    for (w_chunk, x_chunk) in weights_row.chunks(32 * 4).zip(x.chunks(32)) {
+        let (w_elems, rem) = w_chunk.as_chunks::<4>();
+        debug_assert!(rem.is_empty());
+        let mut block_sum = 0.0_f32;
+        for (bytes, &xv) in w_elems.iter().zip(x_chunk.iter()) {
+            block_sum += f32::from_le_bytes(*bytes) * xv;
+        }
+        sum += f64::from(block_sum);
+    }
+    sum as f32
+}
+
+/// Dequantizes a row of little-endian IEEE 754 `F16` values into `dst`.
+pub fn dequantize_row_f16(src: &[u8], dst: &mut [f32]) {
+    assert_eq!(
+        src.len(),
+        dst.len() * 2,
+        "F16 src byte length ({}) must equal dst.len() * 2 ({})",
+        src.len(),
+        dst.len() * 2
+    );
+    let (chunks, rem) = src.as_chunks::<2>();
+    debug_assert!(rem.is_empty());
+    for (bytes, out) in chunks.iter().zip(dst.iter_mut()) {
+        *out = f16::from_le_bytes(*bytes).to_f32();
+    }
+}
+
+/// Computes the fused dot product between a little-endian `F16` weight row and `x`.
+pub fn vec_dot_f16(weights_row: &[u8], x: &[f32]) -> f32 {
+    assert_eq!(
+        weights_row.len(),
+        x.len() * 2,
+        "F16 weights_row byte length ({}) must equal x.len() * 2 ({})",
+        weights_row.len(),
+        x.len() * 2
+    );
+    let mut sum = 0.0_f64;
+    for (w_chunk, x_chunk) in weights_row.chunks(32 * 2).zip(x.chunks(32)) {
+        let (w_elems, rem) = w_chunk.as_chunks::<2>();
+        debug_assert!(rem.is_empty());
+        let mut block_sum = 0.0_f32;
+        for (bytes, &xv) in w_elems.iter().zip(x_chunk.iter()) {
+            block_sum += f16::from_le_bytes(*bytes).to_f32() * xv;
+        }
+        sum += f64::from(block_sum);
+    }
+    sum as f32
+}
+
+/// Dequantizes a row of GGML `Q8_0` blocks (`32` elements / `34` bytes) into `dst`.
+///
+/// Block layout: `[d: f16 (2 B)][qs: [i8; 32]]`, formula `out[i] = d * qs[i] as f32`.
+pub fn dequantize_row_q8_0(src: &[u8], dst: &mut [f32]) {
+    assert!(
+        dst.len().is_multiple_of(QK8_0),
+        "Q8_0 dst length ({}) must be a multiple of {QK8_0}",
+        dst.len()
+    );
+    let expected = (dst.len() / QK8_0) * Q8_0_BLOCK_BYTES;
+    assert_eq!(
+        src.len(),
+        expected,
+        "Q8_0 src byte length ({}) must equal {expected}",
+        src.len()
+    );
+
+    let (src_blocks, src_rem) = src.as_chunks::<Q8_0_BLOCK_BYTES>();
+    let (dst_blocks, dst_rem) = dst.as_chunks_mut::<QK8_0>();
+    debug_assert!(src_rem.is_empty() && dst_rem.is_empty());
+
+    for (block, out_block) in src_blocks.iter().zip(dst_blocks.iter_mut()) {
+        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        let qs = &block[2..];
+        for (i, out) in out_block.iter_mut().enumerate() {
+            *out = d * f32::from(qs[i] as i8);
+        }
+    }
+}
+
+/// Computes the fused dot product between a GGML `Q8_0` weight row and `x`.
+pub fn vec_dot_q8_0(weights_row: &[u8], x: &[f32]) -> f32 {
+    assert!(
+        x.len().is_multiple_of(QK8_0),
+        "Q8_0 input length ({}) must be a multiple of {QK8_0}",
+        x.len()
+    );
+    let expected = (x.len() / QK8_0) * Q8_0_BLOCK_BYTES;
+    assert_eq!(
+        weights_row.len(),
+        expected,
+        "Q8_0 weights_row byte length ({}) must equal {expected}",
+        weights_row.len()
+    );
+
+    let (w_blocks, w_rem) = weights_row.as_chunks::<Q8_0_BLOCK_BYTES>();
+    let (x_blocks, x_rem) = x.as_chunks::<QK8_0>();
+    debug_assert!(w_rem.is_empty() && x_rem.is_empty());
+
+    let mut sum = 0.0_f64;
+    for (block, x_block) in w_blocks.iter().zip(x_blocks.iter()) {
+        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        let qs = &block[2..];
+        let mut block_sum = 0.0_f32;
+        for i in 0..QK8_0 {
+            block_sum += f32::from(qs[i] as i8) * x_block[i];
+        }
+        sum += f64::from(d) * f64::from(block_sum);
+    }
+    sum as f32
+}
+
+/// Dequantizes a row of GGML `Q4_0` blocks (`32` elements / `18` bytes) into `dst`.
+///
+/// Block layout: `[d: f16 (2 B)][qs: [u8; 16]]` with GGML **split-nibble** ordering:
+/// - `out[i]      = d * ((qs[i] & 0x0F) as i32 - 8) as f32` for `i in 0..16` (low nibbles)
+/// - `out[i + 16] = d * ((qs[i] >> 4)   as i32 - 8) as f32` for `i in 0..16` (high nibbles)
+pub fn dequantize_row_q4_0(src: &[u8], dst: &mut [f32]) {
+    assert!(
+        dst.len().is_multiple_of(QK4_0),
+        "Q4_0 dst length ({}) must be a multiple of {QK4_0}",
+        dst.len()
+    );
+    let expected = (dst.len() / QK4_0) * Q4_0_BLOCK_BYTES;
+    assert_eq!(
+        src.len(),
+        expected,
+        "Q4_0 src byte length ({}) must equal {expected}",
+        src.len()
+    );
+
+    let (src_blocks, src_rem) = src.as_chunks::<Q4_0_BLOCK_BYTES>();
+    let (dst_blocks, dst_rem) = dst.as_chunks_mut::<QK4_0>();
+    debug_assert!(src_rem.is_empty() && dst_rem.is_empty());
+
+    for (block, out_block) in src_blocks.iter().zip(dst_blocks.iter_mut()) {
+        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        let qs = &block[2..];
+        for i in 0..16 {
+            let byte = qs[i];
+            let q0 = ((byte & 0x0F) as i32 - 8) as f32;
+            let q1 = ((byte >> 4) as i32 - 8) as f32;
+            out_block[i] = d * q0;
+            out_block[i + 16] = d * q1;
+        }
+    }
+}
+
+/// Computes the fused dot product between a GGML `Q4_0` weight row and `x`
+/// using GGML split-nibble indexing (`0..16` low nibbles, `16..32` high nibbles).
+pub fn vec_dot_q4_0(weights_row: &[u8], x: &[f32]) -> f32 {
+    assert!(
+        x.len().is_multiple_of(QK4_0),
+        "Q4_0 input length ({}) must be a multiple of {QK4_0}",
+        x.len()
+    );
+    let expected = (x.len() / QK4_0) * Q4_0_BLOCK_BYTES;
+    assert_eq!(
+        weights_row.len(),
+        expected,
+        "Q4_0 weights_row byte length ({}) must equal {expected}",
+        weights_row.len()
+    );
+
+    let (w_blocks, w_rem) = weights_row.as_chunks::<Q4_0_BLOCK_BYTES>();
+    let (x_blocks, x_rem) = x.as_chunks::<QK4_0>();
+    debug_assert!(w_rem.is_empty() && x_rem.is_empty());
+
+    let mut sum = 0.0_f64;
+    for (block, x_block) in w_blocks.iter().zip(x_blocks.iter()) {
+        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        let qs = &block[2..];
+        let mut block_sum = 0.0_f32;
+        for i in 0..16 {
+            let byte = qs[i];
+            let q0 = ((byte & 0x0F) as i32 - 8) as f32;
+            let q1 = ((byte >> 4) as i32 - 8) as f32;
+            block_sum += q0 * x_block[i] + q1 * x_block[i + 16];
+        }
+        sum += f64::from(d) * f64::from(block_sum);
+    }
+    sum as f32
+}
+
+/// Encodes `src` as little-endian `F32` bytes.
+pub fn quantize_row_f32(src: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len() * 4);
+    for &v in src {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Encodes `src` as little-endian `F16` bytes.
+pub fn quantize_row_f16(src: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len() * 2);
+    for &v in src {
+        out.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+    }
+    out
+}
+
+/// Quantizes `src` into GGML `Q8_0` blocks (`32` elements / `34` bytes per block).
+pub fn quantize_row_q8_0(src: &[f32]) -> Result<Vec<u8>> {
+    if !src.len().is_multiple_of(QK8_0) {
+        return Err(GgufError::TensorBlockAlignment {
+            name: "<row>".to_string(),
+            elements: src.len() as u64,
+            block_elems: QK8_0,
+            ggml_type: GgmlType::Q8_0.to_string(),
+        });
+    }
+    let (blocks, rem) = src.as_chunks::<QK8_0>();
+    debug_assert!(rem.is_empty());
+    let mut out = Vec::with_capacity(blocks.len() * Q8_0_BLOCK_BYTES);
+    for block in blocks {
+        let amax = block.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+        let d_f16 = f16::from_f32(amax / 127.0);
+        let d = d_f16.to_f32();
+        let inv_d = if d == 0.0 { 0.0 } else { 1.0 / d };
+        out.extend_from_slice(&d_f16.to_le_bytes());
+        for &v in block {
+            let q = (v * inv_d).round().clamp(-127.0, 127.0) as i8;
+            out.push(q as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Quantizes `src` into GGML `Q4_0` blocks (`32` elements / `18` bytes per block)
+/// using GGML split-nibble layout (`0..16` low nibbles, `16..32` high nibbles).
+pub fn quantize_row_q4_0(src: &[f32]) -> Result<Vec<u8>> {
+    if !src.len().is_multiple_of(QK4_0) {
+        return Err(GgufError::TensorBlockAlignment {
+            name: "<row>".to_string(),
+            elements: src.len() as u64,
+            block_elems: QK4_0,
+            ggml_type: GgmlType::Q4_0.to_string(),
+        });
+    }
+    let (blocks, rem) = src.as_chunks::<QK4_0>();
+    debug_assert!(rem.is_empty());
+    let mut out = Vec::with_capacity(blocks.len() * Q4_0_BLOCK_BYTES);
+    for block in blocks {
+        let mut amax = 0.0_f32;
+        let mut max_signed = 0.0_f32;
+        for &v in block {
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+                max_signed = v;
+            }
+        }
+        let d_f16 = f16::from_f32(max_signed / -8.0);
+        let d = d_f16.to_f32();
+        let inv_d = if d == 0.0 { 0.0 } else { 1.0 / d };
+        out.extend_from_slice(&d_f16.to_le_bytes());
+        for i in 0..16 {
+            let q0 = (block[i] * inv_d + 8.5).floor().clamp(0.0, 15.0) as u8;
+            let q1 = (block[i + 16] * inv_d + 8.5).floor().clamp(0.0, 15.0) as u8;
+            out.push((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::{GgufValueType, GGUF_MAGIC};
+
+    #[test]
+    fn f32_and_f16_dequant_and_dot_match_exact_values() {
+        let weights = [1.5_f32, -2.25, 0.0, 3.75, -0.5];
+        let x = [2.0_f32, -1.0, 10.0, 0.5, -4.0];
+
+        let f32_bytes = quantize_row_f32(&weights);
+        let mut deq_f32 = vec![0.0_f32; weights.len()];
+        dequantize_row(GgmlType::F32, &f32_bytes, &mut deq_f32).unwrap();
+        assert_eq!(deq_f32, weights);
+        let dot_f32 = vec_dot(GgmlType::F32, &f32_bytes, &x).unwrap();
+        let expected_dot: f32 = weights.iter().zip(x.iter()).map(|(w, v)| w * v).sum();
+        assert!((dot_f32 - expected_dot).abs() < 1e-6);
+
+        let f16_bytes = quantize_row_f16(&weights);
+        let mut deq_f16 = vec![0.0_f32; weights.len()];
+        dequantize_row(GgmlType::F16, &f16_bytes, &mut deq_f16).unwrap();
+        assert_eq!(deq_f16, weights);
+        let dot_f16 = vec_dot(GgmlType::F16, &f16_bytes, &x).unwrap();
+        assert!((dot_f16 - expected_dot).abs() < 1e-6);
+    }
+
+    #[test]
+    fn q8_0_round_trip_and_fused_dot_match_dequant() {
+        let mut src = Vec::with_capacity(64);
+        let mut x = Vec::with_capacity(64);
+        for i in 0..64 {
+            src.push((i as f32 - 31.5) * 0.05);
+            x.push(((i * 7) % 19) as f32 * 0.1 - 0.9);
+        }
+        let encoded = quantize_row_q8_0(&src).unwrap();
+        assert_eq!(encoded.len(), 2 * Q8_0_BLOCK_BYTES);
+
+        let mut deq = vec![0.0_f32; 64];
+        dequantize_row(GgmlType::Q8_0, &encoded, &mut deq).unwrap();
+        for (&orig, &rec) in src.iter().zip(deq.iter()) {
+            assert!((orig - rec).abs() < 0.02, "orig={orig} rec={rec}");
+        }
+
+        let fused = vec_dot(GgmlType::Q8_0, &encoded, &x).unwrap();
+        let ref_dot: f64 = deq
+            .iter()
+            .zip(x.iter())
+            .map(|(&w, &v)| f64::from(w) * f64::from(v))
+            .sum();
+        assert!((f64::from(fused) - ref_dot).abs() < 1e-5);
+    }
+
+    #[test]
+    fn q4_0_split_nibble_layout_maps_low_to_first_half_and_high_to_second_half() {
+        let mut block = [0u8; Q4_0_BLOCK_BYTES];
+        block[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        for i in 0..16 {
+            let lo = (i as u8) & 0x0F; // 0..15 -> signed -8..7
+            let hi = (15 - i as u8) & 0x0F; // 15..0 -> signed 7..-8
+            block[2 + i] = lo | (hi << 4);
+        }
+
+        let mut out = [0.0_f32; 32];
+        dequantize_row_q4_0(&block, &mut out);
+        for i in 0..16 {
+            let expected_lo = 0.5 * ((i as i32) - 8) as f32;
+            let expected_hi = 0.5 * ((15 - i as i32) - 8) as f32;
+            assert_eq!(out[i], expected_lo, "mismatch at low-nibble index {i}");
+            assert_eq!(
+                out[i + 16],
+                expected_hi,
+                "mismatch at high-nibble index {}",
+                i + 16
+            );
+        }
+
+        // One-hot input at index 16 must hit qs[0] high nibble (+7 * 0.5 = +3.5), not qs[8] low.
+        let mut one_hot = [0.0_f32; 32];
+        one_hot[16] = 1.0;
+        assert_eq!(vec_dot_q4_0(&block, &one_hot), 3.5);
+    }
+
+    #[test]
+    fn quantize_handles_all_zero_blocks_without_nan() {
+        let zeros = [0.0_f32; 32];
+        let q8 = quantize_row_q8_0(&zeros).unwrap();
+        let mut out8 = [1.0_f32; 32];
+        dequantize_row_q8_0(&q8, &mut out8);
+        assert!(out8.iter().all(|&v| v == 0.0));
+
+        let q4 = quantize_row_q4_0(&zeros).unwrap();
+        let mut out4 = [1.0_f32; 32];
+        dequantize_row_q4_0(&q4, &mut out4);
+        assert!(out4.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn quant_tensor_ref_validates_bounds_alignment_types_and_zero_copy_gguf() {
+        // Unsupported type rejected.
+        assert!(matches!(
+            QuantTensorRef::new(&[0u8; 20], GgmlType::Q4_1, 32, 1),
+            Err(GgufError::UnsupportedQuantType(_))
+        ));
+
+        // Zero dimensions rejected.
+        assert!(matches!(
+            QuantTensorRef::new(&[], GgmlType::F32, 0, 1),
+            Err(GgufError::InvalidTensorDimensions { .. })
+        ));
+
+        // Row width not divisible by block size rejected (even if ne0 * ne1 is divisible!).
+        assert!(matches!(
+            QuantTensorRef::new(&[0u8; 18], GgmlType::Q4_0, 16, 2),
+            Err(GgufError::TensorBlockAlignment { .. })
+        ));
+
+        // Wrong byte length rejected.
+        assert!(matches!(
+            QuantTensorRef::new(&[0u8; 12], GgmlType::F32, 4, 1),
+            Err(GgufError::ShapeMismatch { .. })
+        ));
+
+        // Non-divisible row quantization rejected cleanly.
+        assert!(matches!(
+            quantize_row_q8_0(&[0.0; 30]),
+            Err(GgufError::TensorBlockAlignment { .. })
+        ));
+        assert!(matches!(
+            quantize_row_q4_0(&[0.0; 30]),
+            Err(GgufError::TensorBlockAlignment { .. })
+        ));
+
+        // Zero-copy view from a real in-memory GgufFile.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&GGUF_MAGIC);
+        raw.extend_from_slice(&3u32.to_le_bytes());
+        raw.extend_from_slice(&1u64.to_le_bytes());
+        raw.extend_from_slice(&1u64.to_le_bytes());
+
+        let k = "general.name";
+        raw.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        raw.extend_from_slice(k.as_bytes());
+        raw.extend_from_slice(&(GgufValueType::String as u32).to_le_bytes());
+        raw.extend_from_slice(&4u64.to_le_bytes());
+        raw.extend_from_slice(b"test");
+
+        let t = "w";
+        raw.extend_from_slice(&(t.len() as u64).to_le_bytes());
+        raw.extend_from_slice(t.as_bytes());
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        raw.extend_from_slice(&4u64.to_le_bytes()); // ne0 = 4
+        raw.extend_from_slice(&2u64.to_le_bytes()); // ne1 = 2
+        raw.extend_from_slice(&(GgmlType::F32 as u32).to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+
+        let aligned = (raw.len() + 31) & !31;
+        raw.resize(aligned, 0);
+        raw.extend_from_slice(&quantize_row_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]));
+
+        let file = GgufFile::from_bytes(raw).unwrap();
+        let view = QuantTensorRef::from_gguf(&file, "w").unwrap();
+        assert_eq!(view.ne0(), 4);
+        assert_eq!(view.ne1(), 2);
+        assert_eq!(view.row_bytes(), 16);
+        assert_eq!(view.ggml_type(), GgmlType::F32);
+
+        let mut row1 = [0.0_f32; 4];
+        view.dequantize_row(1, &mut row1).unwrap();
+        assert_eq!(row1, [5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(view.vec_dot_row(1, &[1.0, 1.0, 1.0, 1.0]).unwrap(), 26.0);
+        assert!(view.row_data(2).is_err());
+        assert!(view.vec_dot_row(0, &[1.0, 2.0]).is_err());
+    }
+}
