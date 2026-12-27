@@ -51,6 +51,9 @@ pub enum Commands {
         /// Stream the full file through SHA-256.
         #[arg(long)]
         sha256: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Run pure-Rust CPU transformer inference on a Llama or Qwen2 GGUF model.
@@ -158,7 +161,15 @@ mod tests {
             .expect("verify should parse");
         assert!(matches!(
             verify.command,
-            Commands::Verify { model, sha256: true } if model == *"b.gguf"
+            Commands::Verify { model, sha256: true, json: false } if model == *"b.gguf"
+        ));
+
+        let verify_json =
+            Cli::try_parse_from(["ggufkit", "verify", "b.gguf", "--sha256", "--json"])
+                .expect("verify --json should parse");
+        assert!(matches!(
+            verify_json.command,
+            Commands::Verify { model, sha256: true, json: true } if model == *"b.gguf"
         ));
     }
 
