@@ -12,7 +12,7 @@ Single status tracker for `ggufkit` across Bootstrap, Milestones M1–M7 (per `S
 - [x] Quality gates passing (`cargo fetch`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo bench --no-run`)
 
 ## Milestones (M1–M7)
-- [ ] **M1 — Zero-Copy GGUF v2/v3 Parser**: `gguf/{header,value,tensor,reader}.rs`, `tests/synthetic_gguf.rs` test helper. Parses synthetic `.gguf` and real `.gguf` headers instantaneously; rejects invalid magic/version/overflow counts cleanly.
+- [x] **M1 — Zero-Copy GGUF v2/v3 Parser**: `gguf/{header,value,tensor,reader}.rs`, `tests/synthetic_gguf.rs` test helper. Parses synthetic `.gguf` and real `.gguf` headers instantaneously; rejects invalid magic/version/overflow counts cleanly.
 - [ ] **M2 — Fit Calculator & Integrity Verifier**: `fit.rs`, `verify.rs`, CLI `fit` and `verify` (with `--json`). Exact KV-cache and weight math matches hand calculation; `verify` detects overlapping or truncated tensor ranges.
 - [ ] **M3 — `ratatui` Inspector TUI**: `tui.rs` (3 tabs: Overview/Fit, KV Browser with search, Tensor Breakdown with layer filter & bar chart). Opens multi-GB `.gguf` in < 50 ms with minimal RAM.
 - [ ] **M4 — Quantization & Math Kernels**: `quant.rs` (F32, F16, Q8_0, Q4_0 + Q4_K) + `ops.rs` (`matvec`, `rmsnorm`, `rope`, `softmax`, `silu`) + `tests/quant_accuracy.rs`. Matches `f64` reference within `< 1e-4`.
