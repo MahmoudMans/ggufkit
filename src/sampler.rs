@@ -1,6 +1,8 @@
 //! Reproducible token sampling with greedy decoding, temperature scaling, top-K,
 //! top-P nucleus filtering, and llama.cpp-compatible repetition penalty.
 
+use std::cmp::Ordering;
+
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -174,6 +176,37 @@ impl Sampler {
         })
     }
 
+    /// Creates a new validated sampler with pre-allocated scratch buffers sized for `vocab_size`
+    /// so even the very first [`Self::sample`] call performs zero heap allocations (when
+    /// `repeat_last_n <= 4096`).
+    pub fn with_capacity(config: SamplerConfig, vocab_size: usize) -> Result<Self> {
+        config.validate()?;
+        let rng = ChaCha8Rng::seed_from_u64(config.seed);
+        let (candidates_cap, probs_cap) = if config.temp <= 0.0 {
+            (0, 0)
+        } else {
+            let probs_cap = if config.top_k > 0 {
+                config.top_k.min(vocab_size)
+            } else {
+                vocab_size
+            };
+            (vocab_size, probs_cap)
+        };
+        let penalty_cap = if config.repeat_penalty != 1.0 {
+            config.repeat_last_n.min(4096)
+        } else {
+            0
+        };
+        Ok(Self {
+            config,
+            rng,
+            work_logits: Vec::with_capacity(vocab_size),
+            penalty_tokens: Vec::with_capacity(penalty_cap),
+            candidates: Vec::with_capacity(candidates_cap),
+            probs: Vec::with_capacity(probs_cap),
+        })
+    }
+
     /// Returns the sampler configuration.
     pub const fn config(&self) -> &SamplerConfig {
         &self.config
@@ -224,8 +257,13 @@ impl Sampler {
             ));
         }
 
-        let cmp =
-            |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+        // All NaN values were filtered out above, so `partial_cmp` treats `-0.0` and `+0.0`
+        // as equal (matching `argmax_greedy`) and breaks ties deterministically by lowest index.
+        let cmp = |a: &(usize, f32), b: &(usize, f32)| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        };
         if self.config.top_k > 0 && self.config.top_k < self.candidates.len() {
             let k = self.config.top_k;
             self.candidates.select_nth_unstable_by(k - 1, cmp);
@@ -258,15 +296,23 @@ impl Sampler {
         } else {
             let max_f64 = f64::from(max_logit);
             let temp_f64 = f64::from(self.config.temp);
-            let mut sum = 0.0_f64;
             for &(idx, logit) in &self.candidates {
                 let p = ((f64::from(logit) - max_f64) / temp_f64).exp();
+                if p == 0.0 {
+                    // `candidates` is sorted descending, so all remaining entries also underflow
+                    // (or are `-inf`) and must never enter the sampling support.
+                    break;
+                }
                 self.probs.push((idx, p));
-                sum += p;
             }
+            // Sum smallest-to-largest to avoid absorbing long-tail probabilities into the top token.
+            let sum: f64 = self.probs.iter().rev().map(|&(_, p)| p).sum();
             let inv_sum = 1.0_f64 / sum;
             for (_, p) in &mut self.probs {
                 *p *= inv_sum;
+            }
+            while self.probs.len() > 1 && self.probs.last().is_some_and(|&(_, p)| p == 0.0) {
+                self.probs.pop();
             }
         }
 
@@ -284,7 +330,7 @@ impl Sampler {
             }
             self.probs.truncate(keep.max(1));
 
-            let renorm_sum: f64 = self.probs.iter().map(|(_, p)| *p).sum();
+            let renorm_sum: f64 = self.probs.iter().rev().map(|&(_, p)| p).sum();
             if renorm_sum > 0.0 {
                 let inv_renorm = 1.0_f64 / renorm_sum;
                 for (_, p) in &mut self.probs {
@@ -294,16 +340,19 @@ impl Sampler {
         }
 
         // 6. Categorical draw from ChaCha8Rng.
-        let r: f64 = self.rng.gen();
+        // Scale `r in [0, 1)` by the exact forward-order sum so CDF rounding drift cannot fall
+        // through to a zero-probability tail token.
+        let total_p: f64 = self.probs.iter().map(|&(_, p)| p).sum();
+        let target = self.rng.gen::<f64>() * total_p;
         let mut cdf = 0.0_f64;
         for &(idx, p) in &self.probs {
             cdf += p;
-            if r < cdf {
+            if target < cdf {
                 return Ok(idx);
             }
         }
 
-        Ok(self.probs.last().expect("probs is non-empty").0)
+        Ok(self.probs[0].0)
     }
 
     fn apply_penalty_in_work_buf(&mut self, recent_tokens: &[usize]) {
@@ -482,5 +531,97 @@ mod tests {
             sampler.sample(&[f32::NAN, f32::NAN], &[]),
             Err(GgufError::Inference(_))
         ));
+    }
+
+    #[test]
+    fn signed_zero_ties_zero_prob_exclusion_topk_ties_and_extreme_penalties() {
+        // -0.0 and +0.0 must compare equal and pick lowest index 0 in BOTH greedy and top_k=1.
+        assert_eq!(argmax_greedy(&[-0.0_f32, 0.0_f32]).unwrap(), 0);
+        let mut topk1 = Sampler::with_capacity(
+            SamplerConfig {
+                temp: 1.0,
+                top_k: 1,
+                top_p: 1.0,
+                repeat_penalty: 1.0,
+                repeat_last_n: 0,
+                seed: 1,
+            },
+            4,
+        )
+        .unwrap();
+        assert_eq!(topk1.sample(&[-0.0_f32, 0.0_f32], &[]).unwrap(), 0);
+        assert_eq!(topk1.sample(&[0.0_f32, -0.0_f32], &[]).unwrap(), 0);
+
+        // Top-K boundary ties must deterministically keep the lowest indices.
+        // Indices 1, 2, 3, 4 tie at 5.0; top_k=2 must keep ONLY {1, 2}.
+        let mut topk_tie = Sampler::new(SamplerConfig {
+            temp: 1.0,
+            top_k: 2,
+            top_p: 1.0,
+            repeat_penalty: 1.0,
+            repeat_last_n: 0,
+            seed: 42,
+        })
+        .unwrap();
+        for _ in 0..64 {
+            let tok = topk_tie
+                .sample(&[1.0, 5.0, 5.0, 5.0, 5.0, 0.0], &[])
+                .unwrap();
+            assert!(
+                tok == 1 || tok == 2,
+                "top_k=2 tie boundary must keep only {{1, 2}}, got {tok}"
+            );
+        }
+
+        // -inf and underflowed zero-prob tokens must be completely excluded from `self.probs`.
+        let mut full = Sampler::new(SamplerConfig {
+            temp: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            repeat_penalty: 1.0,
+            repeat_last_n: 0,
+            seed: 7,
+        })
+        .unwrap();
+        let logits = [
+            0.0_f32,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            f32::NEG_INFINITY,
+            -1000.0,
+            f32::NAN,
+        ];
+        let tok = full.sample(&logits, &[]).unwrap();
+        assert!(tok < 6);
+        assert_eq!(full.probs.len(), 6);
+        assert!(full.probs.iter().all(|&(idx, p)| idx < 6 && p > 0.0));
+
+        // repeat_penalty < 1.0 with f32::MAX overflows cleanly to +inf (no NaN or panic).
+        let mut boost = Sampler::new(SamplerConfig {
+            temp: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            repeat_penalty: 0.5,
+            repeat_last_n: 4,
+            seed: 9,
+        })
+        .unwrap();
+        assert_eq!(boost.sample(&[f32::MAX, 1.0], &[0]).unwrap(), 0);
+
+        // repeat_penalty > 1.0 with -f32::MAX overflows cleanly to -inf and leaves finite token.
+        let mut pen = Sampler::new(SamplerConfig {
+            temp: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            repeat_penalty: 2.0,
+            repeat_last_n: 4,
+            seed: 9,
+        })
+        .unwrap();
+        assert_eq!(pen.sample(&[-f32::MAX, -1.0], &[0]).unwrap(), 1);
+        assert_eq!(pen.sample(&[-f32::MAX], &[0]).unwrap(), 0);
     }
 }

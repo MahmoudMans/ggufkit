@@ -89,6 +89,11 @@ impl ModelConfig {
 
         let n_layers = read_required_usize(gguf, &format!("{arch_str}.block_count"))?;
         let n_embd = read_required_usize(gguf, &format!("{arch_str}.embedding_length"))?;
+        if n_embd == 0 {
+            return Err(GgufError::InvalidArgument(format!(
+                "{arch_str}.embedding_length must be greater than 0"
+            )));
+        }
         let ffn_dim = read_required_usize(gguf, &format!("{arch_str}.feed_forward_length"))?;
         let n_heads = read_required_usize(gguf, &format!("{arch_str}.attention.head_count"))?;
         if n_heads == 0 {
@@ -124,14 +129,42 @@ impl ModelConfig {
             }
         }
 
-        let rms_norm_eps = read_required_f32(
+        if let Some(rope_dim) =
+            read_optional_usize(gguf, &format!("{arch_str}.rope.dimension_count"))?
+        {
+            if rope_dim != head_dim {
+                return Err(GgufError::InvalidArgument(format!(
+                    "{arch_str}.rope.dimension_count ({rope_dim}) must equal head_dim ({head_dim}); \
+                     partial RoPE is not supported"
+                )));
+            }
+        }
+
+        let rms_norm_eps_f64 = read_required_f64(
             gguf,
             &format!("{arch_str}.attention.layer_norm_rms_epsilon"),
         )?;
-        let rope_freq_base = read_optional_f32(gguf, &format!("{arch_str}.rope.freq_base"))?
-            .unwrap_or(DEFAULT_ROPE_FREQ_BASE);
+        if !rms_norm_eps_f64.is_finite() || rms_norm_eps_f64 < 0.0 {
+            return Err(GgufError::InvalidArgument(format!(
+                "rms_norm_eps must be finite and non-negative, got {rms_norm_eps_f64}"
+            )));
+        }
+        let rms_norm_eps = rms_norm_eps_f64 as f32;
+
+        let rope_freq_base = match read_optional_f64(gguf, &format!("{arch_str}.rope.freq_base"))? {
+            Some(base_f64) => {
+                if !base_f64.is_finite() || base_f64 <= 0.0 {
+                    return Err(GgufError::InvalidArgument(format!(
+                        "rope_freq_base must be finite and positive, got {base_f64}"
+                    )));
+                }
+                base_f64 as f32
+            }
+            None => DEFAULT_ROPE_FREQ_BASE,
+        };
+
         let context_length = read_required_usize(gguf, &format!("{arch_str}.context_length"))?;
-        let vocab_size = infer_vocab_size(gguf, arch_str)?;
+        let vocab_size = infer_vocab_size(gguf, arch_str, n_embd)?;
 
         let config = Self {
             architecture,
@@ -228,18 +261,40 @@ impl ModelConfig {
     }
 
     /// Total query projection dimension (`n_heads * head_dim`).
+    ///
+    /// Assumes [`Self::validate`] holds; see [`Self::checked_q_dim`] for a panic-free alternative.
     pub const fn q_dim(&self) -> usize {
         self.n_heads * self.head_dim
     }
 
+    /// Checked total query projection dimension (`n_heads * head_dim`).
+    pub const fn checked_q_dim(&self) -> Option<usize> {
+        self.n_heads.checked_mul(self.head_dim)
+    }
+
     /// Total key/value projection dimension (`n_kv_heads * head_dim`).
+    ///
+    /// Assumes [`Self::validate`] holds; see [`Self::checked_kv_dim`] for a panic-free alternative.
     pub const fn kv_dim(&self) -> usize {
         self.n_kv_heads * self.head_dim
     }
 
+    /// Checked total key/value projection dimension (`n_kv_heads * head_dim`).
+    pub const fn checked_kv_dim(&self) -> Option<usize> {
+        self.n_kv_heads.checked_mul(self.head_dim)
+    }
+
     /// Number of query heads sharing each KV head (`n_heads / n_kv_heads`).
+    ///
+    /// Assumes [`Self::validate`] holds; see [`Self::checked_kv_group_size`] for a panic-free
+    /// alternative.
     pub const fn kv_group_size(&self) -> usize {
         self.n_heads / self.n_kv_heads
+    }
+
+    /// Checked number of query heads sharing each KV head (`n_heads / n_kv_heads`).
+    pub const fn checked_kv_group_size(&self) -> Option<usize> {
+        self.n_heads.checked_div(self.n_kv_heads)
     }
 }
 
@@ -309,10 +364,10 @@ fn read_optional_usize(gguf: &GgufFile, key: &str) -> Result<Option<usize>> {
     }
 }
 
-fn value_as_f32(key: &str, value: &GgufValue) -> Result<f32> {
+fn value_as_f64(key: &str, value: &GgufValue) -> Result<f64> {
     match value {
-        GgufValue::Float32(v) => Ok(*v),
-        GgufValue::Float64(v) => Ok(*v as f32),
+        GgufValue::Float32(v) => Ok(f64::from(*v)),
+        GgufValue::Float64(v) => Ok(*v),
         other => Err(GgufError::InvalidMetadataType {
             key: key.to_string(),
             expected: "FLOAT32 or FLOAT64",
@@ -321,21 +376,21 @@ fn value_as_f32(key: &str, value: &GgufValue) -> Result<f32> {
     }
 }
 
-fn read_required_f32(gguf: &GgufFile, key: &str) -> Result<f32> {
+fn read_required_f64(gguf: &GgufFile, key: &str) -> Result<f64> {
     let value = gguf
         .get_metadata(key)
         .ok_or_else(|| GgufError::MissingMetadata(key.to_string()))?;
-    value_as_f32(key, value)
+    value_as_f64(key, value)
 }
 
-fn read_optional_f32(gguf: &GgufFile, key: &str) -> Result<Option<f32>> {
+fn read_optional_f64(gguf: &GgufFile, key: &str) -> Result<Option<f64>> {
     match gguf.get_metadata(key) {
-        Some(value) => value_as_f32(key, value).map(Some),
+        Some(value) => value_as_f64(key, value).map(Some),
         None => Ok(None),
     }
 }
 
-fn infer_vocab_size(gguf: &GgufFile, arch: &str) -> Result<usize> {
+fn infer_vocab_size(gguf: &GgufFile, arch: &str, n_embd: usize) -> Result<usize> {
     if let Some(embd) = gguf.tensor_by_name("token_embd.weight") {
         if embd.dims.len() != 2 {
             return Err(GgufError::InvalidTensorDimensions {
@@ -345,6 +400,13 @@ fn infer_vocab_size(gguf: &GgufFile, arch: &str) -> Result<usize> {
                     embd.dims.len(),
                     embd.dims
                 ),
+            });
+        }
+        if embd.dims[0] != n_embd as u64 {
+            return Err(GgufError::ShapeMismatch {
+                name: "token_embd.weight".to_string(),
+                expected: format!("[{n_embd}, vocab_size]"),
+                actual: format!("{:?}", embd.dims),
             });
         }
         return usize::try_from(embd.dims[1]).map_err(|_| {
@@ -670,5 +732,118 @@ mod tests {
             ModelConfig::from_gguf(&build_gguf(asym_v, vec![])),
             Err(GgufError::InvalidArgument(_))
         ));
+
+        // Partial RoPE (rope.dimension_count != head_dim) is rejected instead of silently ignored
+        let mut partial_rope = base_kvs("llama");
+        partial_rope.push(("llama.rope.dimension_count", GgufValue::Uint32(8)));
+        partial_rope.push((
+            "tokenizer.ggml.tokens",
+            GgufValue::Array(vec![GgufValue::String("x".into())]),
+        ));
+        assert!(matches!(
+            ModelConfig::from_gguf(&build_gguf(partial_rope, vec![])),
+            Err(GgufError::InvalidArgument(_))
+        ));
+
+        // Matching rope.dimension_count == head_dim (as emitted by llama.cpp) is accepted
+        let mut full_rope = base_kvs("llama");
+        full_rope.push(("llama.rope.dimension_count", GgufValue::Uint32(16)));
+        full_rope.push((
+            "tokenizer.ggml.tokens",
+            GgufValue::Array(vec![GgufValue::String("x".into())]),
+        ));
+        assert!(ModelConfig::from_gguf(&build_gguf(full_rope, vec![])).is_ok());
+
+        // token_embd.weight dims[0] != embedding_length rejected cleanly
+        let mismatched_embd = build_gguf(
+            base_kvs("llama"),
+            vec![("token_embd.weight", vec![32, 16], GgmlType::F32)],
+        );
+        assert!(matches!(
+            ModelConfig::from_gguf(&mismatched_embd),
+            Err(GgufError::ShapeMismatch { ref name, .. }) if name == "token_embd.weight"
+        ));
+
+        // Negative Float64 that underflows to -0.0 in f32 is still rejected as negative
+        let mut neg_f64_eps = base_kvs("llama");
+        neg_f64_eps[5] = (
+            "llama.attention.layer_norm_rms_epsilon",
+            GgufValue::Float64(-1e-50),
+        );
+        neg_f64_eps.push((
+            "tokenizer.ggml.tokens",
+            GgufValue::Array(vec![GgufValue::String("x".into())]),
+        ));
+        assert!(matches!(
+            ModelConfig::from_gguf(&build_gguf(neg_f64_eps, vec![])),
+            Err(GgufError::InvalidArgument(_))
+        ));
+
+        // Non-string general.architecture rejected with InvalidMetadataType
+        let bad_arch_type =
+            build_gguf(vec![("general.architecture", GgufValue::Uint32(1))], vec![]);
+        assert!(matches!(
+            ModelConfig::from_gguf(&bad_arch_type),
+            Err(GgufError::InvalidMetadataType { ref key, .. }) if key == "general.architecture"
+        ));
+    }
+
+    #[test]
+    fn supports_all_integer_and_float_metadata_variants_and_checked_accessors() {
+        let gguf = build_gguf(
+            vec![
+                ("general.architecture", GgufValue::String("qwen2".into())),
+                ("qwen2.block_count", GgufValue::Uint8(2)),
+                ("qwen2.embedding_length", GgufValue::Int16(64)),
+                ("qwen2.feed_forward_length", GgufValue::Uint16(128)),
+                ("qwen2.attention.head_count", GgufValue::Int8(4)),
+                ("qwen2.attention.head_count_kv", GgufValue::Int32(2)),
+                ("qwen2.attention.key_length", GgufValue::Int64(16)),
+                ("qwen2.rope.dimension_count", GgufValue::Uint64(16)),
+                (
+                    "qwen2.attention.layer_norm_rms_epsilon",
+                    GgufValue::Float64(1e-6),
+                ),
+                ("qwen2.rope.freq_base", GgufValue::Float64(1_000_000.0)),
+                ("qwen2.context_length", GgufValue::Uint64(2048)),
+                ("qwen2.vocab_size", GgufValue::Int64(32)),
+            ],
+            vec![],
+        );
+        let cfg = ModelConfig::from_gguf(&gguf).expect("all integer/f64 variants should parse");
+        assert_eq!(cfg.n_layers, 2);
+        assert_eq!(cfg.n_embd, 64);
+        assert_eq!(cfg.ffn_dim, 128);
+        assert_eq!(cfg.n_heads, 4);
+        assert_eq!(cfg.n_kv_heads, 2);
+        assert_eq!(cfg.head_dim, 16);
+        assert_eq!(cfg.vocab_size, 32);
+        assert_eq!(cfg.context_length, 2048);
+        assert_eq!(cfg.checked_q_dim(), Some(64));
+        assert_eq!(cfg.checked_kv_dim(), Some(32));
+        assert_eq!(cfg.checked_kv_group_size(), Some(2));
+
+        // Negative signed integer rejected cleanly
+        let neg_int = build_gguf(
+            vec![
+                ("general.architecture", GgufValue::String("llama".into())),
+                ("llama.block_count", GgufValue::Int8(-1)),
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            ModelConfig::from_gguf(&neg_int),
+            Err(GgufError::InvalidArgument(_))
+        ));
+
+        // Checked accessors never panic on manually constructed invalid configs
+        let mut invalid = cfg;
+        invalid.n_kv_heads = 0;
+        assert_eq!(invalid.checked_kv_group_size(), None);
+        invalid.n_heads = usize::MAX;
+        invalid.head_dim = 2;
+        assert_eq!(invalid.checked_q_dim(), None);
+        invalid.n_kv_heads = usize::MAX;
+        assert_eq!(invalid.checked_kv_dim(), None);
     }
 }
