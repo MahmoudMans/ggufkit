@@ -4,5 +4,6 @@ pub mod cli;
 pub mod error;
 pub mod fit;
 pub mod gguf;
+pub mod verify;
 
 pub use error::{GgufError, Result};
