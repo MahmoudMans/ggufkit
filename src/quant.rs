@@ -368,15 +368,11 @@ pub fn vec_dot_f32(weights_row: &[u8], x: &[f32]) -> f32 {
         weights_row.len(),
         x.len() * 4
     );
+    let (w_elems, rem) = weights_row.as_chunks::<4>();
+    debug_assert!(rem.is_empty());
     let mut sum = 0.0_f64;
-    for (w_chunk, x_chunk) in weights_row.chunks(32 * 4).zip(x.chunks(32)) {
-        let (w_elems, rem) = w_chunk.as_chunks::<4>();
-        debug_assert!(rem.is_empty());
-        let mut block_sum = 0.0_f32;
-        for (bytes, &xv) in w_elems.iter().zip(x_chunk.iter()) {
-            block_sum += f32::from_le_bytes(*bytes) * xv;
-        }
-        sum += f64::from(block_sum);
+    for (bytes, &xv) in w_elems.iter().zip(x.iter()) {
+        sum += f64::from(f32::from_le_bytes(*bytes)) * f64::from(xv);
     }
     sum as f32
 }
@@ -406,15 +402,11 @@ pub fn vec_dot_f16(weights_row: &[u8], x: &[f32]) -> f32 {
         weights_row.len(),
         x.len() * 2
     );
+    let (w_elems, rem) = weights_row.as_chunks::<2>();
+    debug_assert!(rem.is_empty());
     let mut sum = 0.0_f64;
-    for (w_chunk, x_chunk) in weights_row.chunks(32 * 2).zip(x.chunks(32)) {
-        let (w_elems, rem) = w_chunk.as_chunks::<2>();
-        debug_assert!(rem.is_empty());
-        let mut block_sum = 0.0_f32;
-        for (bytes, &xv) in w_elems.iter().zip(x_chunk.iter()) {
-            block_sum += f16::from_le_bytes(*bytes).to_f32() * xv;
-        }
-        sum += f64::from(block_sum);
+    for (bytes, &xv) in w_elems.iter().zip(x.iter()) {
+        sum += f64::from(f16::from_le_bytes(*bytes).to_f32()) * f64::from(xv);
     }
     sum as f32
 }
@@ -470,13 +462,13 @@ pub fn vec_dot_q8_0(weights_row: &[u8], x: &[f32]) -> f32 {
 
     let mut sum = 0.0_f64;
     for (block, x_block) in w_blocks.iter().zip(x_blocks.iter()) {
-        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        let d = f64::from(f16::from_le_bytes([block[0], block[1]]).to_f32());
         let qs = &block[2..];
-        let mut block_sum = 0.0_f32;
+        let mut block_sum = 0.0_f64;
         for i in 0..QK8_0 {
-            block_sum += f32::from(qs[i] as i8) * x_block[i];
+            block_sum += f64::from(qs[i] as i8) * f64::from(x_block[i]);
         }
-        sum += f64::from(d) * f64::from(block_sum);
+        sum += d * block_sum;
     }
     sum as f32
 }
@@ -539,16 +531,16 @@ pub fn vec_dot_q4_0(weights_row: &[u8], x: &[f32]) -> f32 {
 
     let mut sum = 0.0_f64;
     for (block, x_block) in w_blocks.iter().zip(x_blocks.iter()) {
-        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        let d = f64::from(f16::from_le_bytes([block[0], block[1]]).to_f32());
         let qs = &block[2..];
-        let mut block_sum = 0.0_f32;
+        let mut block_sum = 0.0_f64;
         for i in 0..16 {
             let byte = qs[i];
-            let q0 = ((byte & 0x0F) as i32 - 8) as f32;
-            let q1 = ((byte >> 4) as i32 - 8) as f32;
-            block_sum += q0 * x_block[i] + q1 * x_block[i + 16];
+            let q0 = f64::from((byte & 0x0F) as i32 - 8);
+            let q1 = f64::from((byte >> 4) as i32 - 8);
+            block_sum += q0 * f64::from(x_block[i]) + q1 * f64::from(x_block[i + 16]);
         }
-        sum += f64::from(d) * f64::from(block_sum);
+        sum += d * block_sum;
     }
     sum as f32
 }
@@ -706,38 +698,29 @@ pub fn vec_dot_q4_k(weights_row: &[u8], x: &[f32]) -> f32 {
 
     let mut sum = 0.0_f64;
     for (block, x_block) in w_blocks.iter().zip(x_blocks.iter()) {
-        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
-        let dmin = f16::from_le_bytes([block[2], block[3]]).to_f32();
+        let d = f64::from(f16::from_le_bytes([block[0], block[1]]).to_f32());
+        let dmin = f64::from(f16::from_le_bytes([block[2], block[3]]).to_f32());
         let scales: &[u8; K_SCALE_SIZE] = block[4..16].try_into().expect("fixed 12-byte slice");
         let qs = &block[16..144];
 
         for chunk in 0..4 {
             let (sc1, m1) = get_scale_min_k4(2 * chunk, scales);
             let (sc2, m2) = get_scale_min_k4(2 * chunk + 1, scales);
-            let d1 = d * f32::from(sc1);
-            let min1 = dmin * f32::from(m1);
-            let d2 = d * f32::from(sc2);
-            let min2 = dmin * f32::from(m2);
+            let d1 = d * f64::from(sc1);
+            let min1 = dmin * f64::from(m1);
+            let d2 = d * f64::from(sc2);
+            let min2 = dmin * f64::from(m2);
 
             let q = &qs[chunk * 32..(chunk + 1) * 32];
             let x_lo = &x_block[chunk * 64..chunk * 64 + 32];
             let x_hi = &x_block[chunk * 64 + 32..chunk * 64 + 64];
 
-            let mut sum_q1 = 0.0_f32;
-            let mut sum_x1 = 0.0_f32;
-            let mut sum_q2 = 0.0_f32;
-            let mut sum_x2 = 0.0_f32;
             for l in 0..32 {
                 let byte = q[l];
-                let xl = x_lo[l];
-                let xh = x_hi[l];
-                sum_q1 += f32::from(byte & 0x0F) * xl;
-                sum_x1 += xl;
-                sum_q2 += f32::from(byte >> 4) * xh;
-                sum_x2 += xh;
+                let w_lo = d1 * f64::from(byte & 0x0F) - min1;
+                let w_hi = d2 * f64::from(byte >> 4) - min2;
+                sum += w_lo * f64::from(x_lo[l]) + w_hi * f64::from(x_hi[l]);
             }
-            sum += f64::from(d1) * f64::from(sum_q1) - f64::from(min1) * f64::from(sum_x1);
-            sum += f64::from(d2) * f64::from(sum_q2) - f64::from(min2) * f64::from(sum_x2);
         }
     }
     sum as f32
@@ -761,7 +744,37 @@ pub fn quantize_row_f16(src: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Largest finite IEEE 754 binary16 magnitude (`65504.0`).
+const F16_MAX_F64: f64 = 65_504.0;
+/// Smallest positive subnormal IEEE 754 binary16 value (`2^-24`).
+const F16_MIN_SUBNORMAL_F64: f64 = 5.960_464_477_539_063e-8;
+
+fn ensure_all_finite(src: &[f32], ggml_type: GgmlType) -> Result<()> {
+    if let Some((idx, &val)) = src.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(GgufError::InvalidArgument(format!(
+            "quantize_row({ggml_type}): non-finite input {val} at index {idx}"
+        )));
+    }
+    Ok(())
+}
+
+fn scale_to_f16_k4(max_val: f64) -> f16 {
+    if max_val <= 0.0 {
+        return f16::ZERO;
+    }
+    let scaled = (max_val / 63.0).min(F16_MAX_F64) as f32;
+    let d = f16::from_f32(scaled);
+    if d == f16::ZERO && max_val >= 0.5 * F16_MIN_SUBNORMAL_F64 {
+        f16::from_bits(1)
+    } else {
+        d
+    }
+}
+
 /// Quantizes `src` into GGML `Q8_0` blocks (`32` elements / `34` bytes per block).
+///
+/// Rejects non-finite inputs and saturates block scales to finite `f16::MAX` rather
+/// than overflowing `d` to infinity.
 pub fn quantize_row_q8_0(src: &[f32]) -> Result<Vec<u8>> {
     if !src.len().is_multiple_of(QK8_0) {
         return Err(GgufError::TensorBlockAlignment {
@@ -771,17 +784,20 @@ pub fn quantize_row_q8_0(src: &[f32]) -> Result<Vec<u8>> {
             ggml_type: GgmlType::Q8_0.to_string(),
         });
     }
+    ensure_all_finite(src, GgmlType::Q8_0)?;
     let (blocks, rem) = src.as_chunks::<QK8_0>();
     debug_assert!(rem.is_empty());
     let mut out = Vec::with_capacity(blocks.len() * Q8_0_BLOCK_BYTES);
     for block in blocks {
-        let amax = block.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
-        let d_f16 = f16::from_f32(amax / 127.0);
-        let d = d_f16.to_f32();
+        let amax = block
+            .iter()
+            .fold(0.0_f64, |m, &v| m.max(f64::from(v).abs()));
+        let d_f16 = f16::from_f32((amax / 127.0).min(F16_MAX_F64) as f32);
+        let d = f64::from(d_f16.to_f32());
         let inv_d = if d == 0.0 { 0.0 } else { 1.0 / d };
         out.extend_from_slice(&d_f16.to_le_bytes());
         for &v in block {
-            let q = (v * inv_d).round().clamp(-127.0, 127.0) as i8;
+            let q = (f64::from(v) * inv_d).round().clamp(-127.0, 127.0) as i8;
             out.push(q as u8);
         }
     }
@@ -790,6 +806,9 @@ pub fn quantize_row_q8_0(src: &[f32]) -> Result<Vec<u8>> {
 
 /// Quantizes `src` into GGML `Q4_0` blocks (`32` elements / `18` bytes per block)
 /// using GGML split-nibble layout (`0..16` low nibbles, `16..32` high nibbles).
+///
+/// Rejects non-finite inputs and saturates block scales to finite `[-f16::MAX, f16::MAX]`
+/// rather than overflowing `d` to infinity.
 pub fn quantize_row_q4_0(src: &[f32]) -> Result<Vec<u8>> {
     if !src.len().is_multiple_of(QK4_0) {
         return Err(GgufError::TensorBlockAlignment {
@@ -799,26 +818,30 @@ pub fn quantize_row_q4_0(src: &[f32]) -> Result<Vec<u8>> {
             ggml_type: GgmlType::Q4_0.to_string(),
         });
     }
+    ensure_all_finite(src, GgmlType::Q4_0)?;
     let (blocks, rem) = src.as_chunks::<QK4_0>();
     debug_assert!(rem.is_empty());
     let mut out = Vec::with_capacity(blocks.len() * Q4_0_BLOCK_BYTES);
     for block in blocks {
-        let mut amax = 0.0_f32;
-        let mut max_signed = 0.0_f32;
+        let mut amax = 0.0_f64;
+        let mut max_signed = 0.0_f64;
         for &v in block {
-            let av = v.abs();
+            let vf = f64::from(v);
+            let av = vf.abs();
             if av > amax {
                 amax = av;
-                max_signed = v;
+                max_signed = vf;
             }
         }
-        let d_f16 = f16::from_f32(max_signed / -8.0);
-        let d = d_f16.to_f32();
+        let d_f16 = f16::from_f32((max_signed / -8.0).clamp(-F16_MAX_F64, F16_MAX_F64) as f32);
+        let d = f64::from(d_f16.to_f32());
         let inv_d = if d == 0.0 { 0.0 } else { 1.0 / d };
         out.extend_from_slice(&d_f16.to_le_bytes());
         for i in 0..16 {
-            let q0 = (block[i] * inv_d + 8.5).floor().clamp(0.0, 15.0) as u8;
-            let q1 = (block[i + 16] * inv_d + 8.5).floor().clamp(0.0, 15.0) as u8;
+            let q0 = (f64::from(block[i]) * inv_d + 8.5).floor().clamp(0.0, 15.0) as u8;
+            let q1 = (f64::from(block[i + 16]) * inv_d + 8.5)
+                .floor()
+                .clamp(0.0, 15.0) as u8;
             out.push((q0 & 0x0F) | ((q1 & 0x0F) << 4));
         }
     }
@@ -826,6 +849,10 @@ pub fn quantize_row_q4_0(src: &[f32]) -> Result<Vec<u8>> {
 }
 
 /// Quantizes `src` into GGML `Q4_K` super-blocks (`256` elements / `144` bytes per super-block).
+///
+/// Rejects non-finite inputs, computes sub-block spans in `f64`, saturates super-block
+/// scales to finite `f16::MAX`, and falls back to `f16` min positive subnormal when
+/// small non-zero sub-blocks would otherwise underflow `max / 63.0` to zero.
 pub fn quantize_row_q4_k(src: &[f32]) -> Result<Vec<u8>> {
     if !src.len().is_multiple_of(QK_K) {
         return Err(GgufError::TensorBlockAlignment {
@@ -835,27 +862,29 @@ pub fn quantize_row_q4_k(src: &[f32]) -> Result<Vec<u8>> {
             ggml_type: GgmlType::Q4_K.to_string(),
         });
     }
+    ensure_all_finite(src, GgmlType::Q4_K)?;
     let (super_blocks, rem) = src.as_chunks::<QK_K>();
     debug_assert!(rem.is_empty());
     let mut out = Vec::with_capacity(super_blocks.len() * Q4_K_BLOCK_BYTES);
 
     for super_block in super_blocks {
-        let mut sub_scales = [0.0_f32; 8];
-        let mut sub_mins = [0.0_f32; 8];
-        let mut max_scale = 0.0_f32;
-        let mut max_min = 0.0_f32;
+        let mut sub_scales = [0.0_f64; 8];
+        let mut sub_mins = [0.0_f64; 8];
+        let mut max_scale = 0.0_f64;
+        let mut max_min = 0.0_f64;
 
         let (sub_blocks, sub_rem) = super_block.as_chunks::<32>();
         debug_assert!(sub_rem.is_empty());
         for (j, sub) in sub_blocks.iter().enumerate() {
-            let mut min_v = 0.0_f32;
-            let mut max_v = sub[0];
+            let mut min_v = 0.0_f64;
+            let mut max_v = f64::from(sub[0]);
             for &v in sub {
-                if v < min_v {
-                    min_v = v;
+                let vf = f64::from(v);
+                if vf < min_v {
+                    min_v = vf;
                 }
-                if v > max_v {
-                    max_v = v;
+                if vf > max_v {
+                    max_v = vf;
                 }
             }
             let m = -min_v;
@@ -870,10 +899,10 @@ pub fn quantize_row_q4_k(src: &[f32]) -> Result<Vec<u8>> {
             }
         }
 
-        let d_f16 = f16::from_f32(max_scale / 63.0);
-        let dmin_f16 = f16::from_f32(max_min / 63.0);
-        let d = d_f16.to_f32();
-        let dmin = dmin_f16.to_f32();
+        let d_f16 = scale_to_f16_k4(max_scale);
+        let dmin_f16 = scale_to_f16_k4(max_min);
+        let d = f64::from(d_f16.to_f32());
+        let dmin = f64::from(dmin_f16.to_f32());
 
         let mut sc_q = [0u8; 8];
         let mut mn_q = [0u8; 8];
@@ -892,10 +921,10 @@ pub fn quantize_row_q4_k(src: &[f32]) -> Result<Vec<u8>> {
 
         let mut quants = [0u8; QK_K];
         for j in 0..8 {
-            let s = d * f32::from(sc_q[j]);
-            let m = dmin * f32::from(mn_q[j]);
+            let s = d * f64::from(sc_q[j]);
+            let m = dmin * f64::from(mn_q[j]);
             for l in 0..32 {
-                let v = super_block[j * 32 + l];
+                let v = f64::from(super_block[j * 32 + l]);
                 quants[j * 32 + l] = if s == 0.0 {
                     0
                 } else {

@@ -85,7 +85,8 @@ pub fn rmsnorm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
 /// Applies numerically stable in-place softmax over `x`.
 ///
 /// Subtracts `max(x)` before exponentiation and accumulates the normalization denominator
-/// in `f64`. Empty slices are a safe no-op; all-`-inf` slices resolve cleanly to `0.0`.
+/// in `f64`. Empty slices are a safe no-op; all-`-inf` slices resolve cleanly to `0.0`;
+/// slices containing `NaN` or `+inf` resolve consistently to `NaN` across all entries.
 pub fn softmax_inplace(x: &mut [f32]) {
     if x.is_empty() {
         return;
@@ -101,6 +102,10 @@ pub fn softmax_inplace(x: &mut [f32]) {
         x.fill(0.0);
         return;
     }
+    if max.is_nan() || max == f32::INFINITY {
+        x.fill(f32::NAN);
+        return;
+    }
 
     let max_f64 = f64::from(max);
     let mut sum = 0.0_f64;
@@ -110,11 +115,9 @@ pub fn softmax_inplace(x: &mut [f32]) {
         sum += e;
     }
 
-    if sum > 0.0 && sum.is_finite() {
-        let inv_sum = 1.0_f64 / sum;
-        for v in x.iter_mut() {
-            *v = (f64::from(*v) * inv_sum) as f32;
-        }
+    let inv_sum = 1.0_f64 / sum;
+    for v in x.iter_mut() {
+        *v = (f64::from(*v) * inv_sum) as f32;
     }
 }
 
