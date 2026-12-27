@@ -276,6 +276,14 @@ impl<'a> QuantTensorRef<'a> {
         Ok(self.vec_dot_slice(src, x))
     }
 
+    /// Fast internal row dot product used by [`crate::ops::matvec`] after caller-level shape checks.
+    #[inline]
+    pub(crate) fn vec_dot_row_checked(&self, row: usize, x: &[f32]) -> f32 {
+        debug_assert!(row < self.ne1);
+        debug_assert_eq!(x.len(), self.ne0);
+        self.vec_dot_slice(self.row_slice(row), x)
+    }
+
     #[inline]
     fn row_slice(&self, row: usize) -> &'a [u8] {
         let start = row * self.row_bytes;
