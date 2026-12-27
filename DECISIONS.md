@@ -21,3 +21,8 @@ This log records autonomous engineering decisions made while implementing `ggufk
 - **Status:** Accepted (Milestone 2)
 - **Context:** `SPEC.md` Section 4.2 specifies `--ram-gb`, `--bandwidth-gbs`, 75% macOS unified-memory safe ceiling, and a `batch_size` term in `scratch_bytes`.
 - **Decision:** Treat `--ram-gb` and memory reporting in binary GiB (`1024^3` bytes) matching OS RAM reporting, treat `--bandwidth-gbs` against decimal model weight GB (`10^9` bytes) matching vendor memory bandwidth specs, default `headroom_pct` to `75.0%` on macOS and `80.0%` on Linux/other platforms, and use `batch_size = 1` for single-stream decode fit estimation.
+
+## ADR-005: Validated `QuantTensorRef` Invariants and `f64` Accumulation in Math Kernels
+- **Status:** Accepted (Milestone 4)
+- **Context:** Quantized matrix-vector kernels and transformer ops run in the inference hot loop and must never allocate per token or panic on malformed GGUF tensors while maintaining `< 1e-4` agreement against an `f64` reference.
+- **Decision:** Enforce all tensor invariants (`SupportedQuant`, non-zero 1D/2D dims, `ne0 % block_elems == 0`, overflow-checked `row_bytes * ne1 == data.len()`) when constructing `QuantTensorRef<'a>`, allowing `ops::matvec` to remain zero-allocation and free of unreachable quant branches. Accumulate block sums in `f64` inside `vec_dot_*`, accumulate sum-of-squares and normalization in `f64` in `rmsnorm` and `softmax_inplace`, and compute RoPE angles and 2D rotations in `f64`.
