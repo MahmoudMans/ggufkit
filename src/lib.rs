@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod error;
+pub mod fit;
 pub mod gguf;
 
 pub use error::{GgufError, Result};
