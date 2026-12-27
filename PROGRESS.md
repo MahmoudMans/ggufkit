@@ -1,0 +1,28 @@
+# Implementation & Hardening Progress (`PROGRESS.md`)
+
+Single status tracker for `ggufkit` across Bootstrap, Milestones M1–M7 (per `SPEC.md` Section 7), and Hardening Rounds 1–5.
+
+## Phase 0 — Bootstrap & Guardrails
+- [ ] `SPEC.md` saved verbatim
+- [ ] `AGENTS.md` and `GEMINI.md` autonomous rules
+- [ ] `DECISIONS.md` and `PROGRESS.md` tracking docs
+- [ ] `Cargo.toml` matching `SPEC.md` blueprint (`edition = "2021"`, `license = "MIT OR Apache-2.0"`, dependencies, `[[bench]]`)
+- [ ] `.gitignore` updated (`*.gguf`, `.DS_Store`, `*.profraw`)
+- [ ] Crate skeleton (`src/lib.rs`, `src/main.rs`, `src/cli.rs`, `src/error.rs`, `benches/kernels_bench.rs`)
+- [ ] Quality gates passing (`cargo fetch`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo bench --no-run`)
+
+## Milestones (M1–M7)
+- [ ] **M1 — Zero-Copy GGUF v2/v3 Parser**: `gguf/{header,value,tensor,reader}.rs`, `tests/synthetic_gguf.rs` test helper. Parses synthetic `.gguf` and real `.gguf` headers instantaneously; rejects invalid magic/version/overflow counts cleanly.
+- [ ] **M2 — Fit Calculator & Integrity Verifier**: `fit.rs`, `verify.rs`, CLI `fit` and `verify` (with `--json`). Exact KV-cache and weight math matches hand calculation; `verify` detects overlapping or truncated tensor ranges.
+- [ ] **M3 — `ratatui` Inspector TUI**: `tui.rs` (3 tabs: Overview/Fit, KV Browser with search, Tensor Breakdown with layer filter & bar chart). Opens multi-GB `.gguf` in < 50 ms with minimal RAM.
+- [ ] **M4 — Quantization & Math Kernels**: `quant.rs` (F32, F16, Q8_0, Q4_0 + Q4_K) + `ops.rs` (`matvec`, `rmsnorm`, `rope`, `softmax`, `silu`) + `tests/quant_accuracy.rs`. Matches `f64` reference within `< 1e-4`.
+- [ ] **M5 — Llama / Qwen2 Forward Pass + KV-Cache**: `model/{config,kv_cache,llama}.rs`, `sampler.rs`, `tests/forward_pass.rs`. Tiny 2-layer synthetic model passes `f64` logits and KV-cache incremental equivalence tests.
+- [ ] **M6 — Embedded BPE Tokenizer & `run`**: `tokenizer.rs` (SentencePiece + GPT-2/Qwen byte BPE), `run` & `tokenize` streaming CLI, `Q4_K` integration. Generates coherent greedy text matching llama.cpp.
+- [ ] **M7 — Parallel Optimization, NEON & Benchmarks**: `rayon` row parallelism, optional `aarch64` NEON dot kernel, `bench` CLI, `benches/kernels_bench.rs`, `README.md`.
+
+## Hardening Rounds (1–5)
+- [ ] **Round 1 — Spec Compliance & Full E2E Matrix** (`tests/round1_spec_matrix.rs`)
+- [ ] **Round 2 — Mathematical & Numerical Precision Audit** (`tests/round2_math_audit.rs`)
+- [ ] **Round 3 — Adversarial Fuzzing, Hostile GGUFs & Safety Audit** (`tests/round3_fuzz_safety.rs`)
+- [ ] **Round 4 — TUI Stress, Tokenizer Torture, Zero-Copy Latency & Concurrency** (`tests/round4_tui_tok_perf.rs`)
+- [ ] **Round 5 — Clean-Room Release Audit, 3-Way Review & Sign-Off** (`AUDIT_REPORT.md`)
