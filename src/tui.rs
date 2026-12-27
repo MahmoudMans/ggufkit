@@ -705,7 +705,7 @@ fn format_value_bounded(value: &GgufValue) -> (String, String, bool) {
                 .map(format_scalar_compact)
                 .collect();
             let summary = if total > SUMMARY_ARRAY_ITEMS {
-                format!("[{}, ... ({total} items)]", head.join(", "))
+                format!("[{total} items] {}, ...", head.join(", "))
             } else {
                 format!("[{}]", head.join(", "))
             };
@@ -715,7 +715,15 @@ fn format_value_bounded(value: &GgufValue) -> (String, String, bool) {
                 .enumerate()
                 .map(|(idx, item)| format!("[{idx}] {}", format_scalar_compact(item)))
                 .collect();
-            let mut expanded = format!("Array length: {total}\n{}", preview_items.join("\n"));
+            let mut expanded = if total > PREVIEW_ARRAY_ITEMS {
+                format!(
+                    "Array length: {total} (showing first {PREVIEW_ARRAY_ITEMS}; {} more items truncated)\n{}",
+                    total - PREVIEW_ARRAY_ITEMS,
+                    preview_items.join("\n")
+                )
+            } else {
+                format!("Array length: {total}\n{}", preview_items.join("\n"))
+            };
             if total > PREVIEW_ARRAY_ITEMS {
                 expanded.push_str(&format!(
                     "\n... ({} more items truncated)",

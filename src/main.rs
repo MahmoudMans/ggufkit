@@ -4,6 +4,7 @@ use clap::Parser;
 use ggufkit::cli::{Cli, Commands};
 use ggufkit::fit::{self, FitOptions};
 use ggufkit::gguf::GgufFile;
+use ggufkit::tui;
 use ggufkit::verify;
 use ggufkit::{GgufError, Result};
 
@@ -34,7 +35,10 @@ fn run(cli: Cli) -> Result<bool> {
             }
             Ok(true)
         }
-        Commands::Inspect { .. } => Err(GgufError::NotYetImplemented("inspect (Milestone 3)")),
+        Commands::Inspect { model } => {
+            tui::run_tui(&model)?;
+            Ok(true)
+        }
         Commands::Verify {
             model,
             sha256,
