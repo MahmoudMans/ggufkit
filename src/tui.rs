@@ -12,14 +12,14 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Tabs};
+use ratatui::widgets::{BarChart, Block, Borders, Cell, Gauge, Paragraph, Row, Table, Tabs};
 use ratatui::{Frame, Terminal};
 
 use crate::error::Result;
-use crate::fit::{self, FitOptions, FitReport, QuantBreakdown};
+use crate::fit::{self, FitOptions, FitReport, FitVerdict, QuantBreakdown};
 use crate::gguf::{GgufFile, GgufValue};
 
 /// Maximum array items included in the compact single-line table summary.
@@ -800,11 +800,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
 
     if chunks[1].width > 0 && chunks[1].height > 0 {
         match app.active_tab {
-            Tab::Overview => {
-                let body = Paragraph::new("Overview & Memory Fit")
-                    .block(Block::default().borders(Borders::ALL).title(" Overview "));
-                frame.render_widget(body, chunks[1]);
-            }
+            Tab::Overview => draw_overview(frame, chunks[1], app),
             Tab::Metadata => {
                 let body = Paragraph::new("Metadata KV Browser")
                     .block(Block::default().borders(Borders::ALL).title(" Metadata "));
@@ -833,6 +829,202 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         };
         let footer = Paragraph::new(footer_text).style(Style::default().fg(Color::DarkGray));
         frame.render_widget(footer, chunks[2]);
+    }
+}
+
+fn verdict_style(verdict: FitVerdict) -> Style {
+    match verdict {
+        FitVerdict::Fits => Style::default().fg(Color::Green),
+        FitVerdict::Tight => Style::default().fg(Color::Yellow),
+        FitVerdict::Oom => Style::default().fg(Color::Red),
+    }
+}
+
+fn draw_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(7.min(area.height)),
+            Constraint::Length(7.min(area.height.saturating_sub(7))),
+            Constraint::Min(0),
+        ])
+        .split(area);
+
+    if sections[0].height > 0 {
+        let top_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .split(sections[0]);
+
+        let model_name = app.model_name.as_deref().unwrap_or("<unnamed>");
+        let arch_line = if let Some(ref report) = app.fit_report {
+            format!(
+                "Layers: {} | Embd: {} | Heads: {}/{} | HeadDim: {}",
+                report.model.n_layers,
+                report.model.n_embd,
+                report.model.n_heads,
+                report.model.n_kv_heads,
+                report.model.head_dim
+            )
+        } else {
+            "Architecture hyperparameters unavailable".to_string()
+        };
+        let summary_lines = vec![
+            Line::from(vec![
+                Span::styled("Model: ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(model_name),
+            ]),
+            Line::from(vec![
+                Span::styled("Arch:  ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(format!(
+                    "{} (GGUF v{}, align {})",
+                    app.architecture, app.version, app.alignment
+                )),
+            ]),
+            Line::from(vec![
+                Span::styled("Size:  ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(format!(
+                    "{} params | {} weights | {} file",
+                    fit::format_params(app.total_params),
+                    fit::format_bytes(app.weights_bytes),
+                    fit::format_bytes(app.file_bytes),
+                )),
+            ]),
+            Line::from(arch_line),
+            Line::from(format!(
+                "Tensors: {} | Metadata KVs: {}",
+                app.tensors.len(),
+                app.kv_entries.len()
+            )),
+        ];
+        let summary = Paragraph::new(summary_lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Model Summary "),
+        );
+        frame.render_widget(summary, top_cols[0]);
+
+        let safe_budget = app
+            .fit_report
+            .as_ref()
+            .map(|r| r.safe_budget_bytes)
+            .unwrap_or(app.host_total_ram_bytes);
+        let ratio = if safe_budget == 0 {
+            0.0
+        } else {
+            (app.weights_bytes as f64 / safe_budget as f64).clamp(0.0, 1.0)
+        };
+        let gauge_color = if ratio <= 0.85 {
+            Color::Green
+        } else if ratio < 1.0 {
+            Color::Yellow
+        } else {
+            Color::Red
+        };
+        let gauge_label = format!(
+            "{} / {} safe (RAM: {} free / {} total)",
+            fit::format_bytes(app.weights_bytes),
+            fit::format_bytes(safe_budget),
+            fit::format_bytes(app.host_available_ram_bytes),
+            fit::format_bytes(app.host_total_ram_bytes),
+        );
+        let gauge = Gauge::default()
+            .block(Block::default().borders(Borders::ALL).title(" Host RAM "))
+            .gauge_style(Style::default().fg(gauge_color))
+            .ratio(ratio)
+            .label(gauge_label);
+        frame.render_widget(gauge, top_cols[1]);
+    }
+
+    if sections[1].height >= 3 {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(" Quantization Mix (Weight Share) ");
+        if app.quant_breakdown.is_empty() || app.weights_bytes == 0 {
+            let empty = Paragraph::new("No tensor weight data").block(block);
+            frame.render_widget(empty, sections[1]);
+        } else {
+            let bar_data: Vec<(&str, u64)> = app
+                .quant_breakdown
+                .iter()
+                .take(8)
+                .map(|q| {
+                    let pct = ((q.bytes as f64 / app.weights_bytes as f64) * 100.0).round() as u64;
+                    (q.ggml_type.as_str(), pct)
+                })
+                .collect();
+            let chart = BarChart::default()
+                .block(block)
+                .data(&bar_data)
+                .bar_width(7)
+                .bar_gap(2)
+                .value_style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .bar_style(Style::default().fg(Color::Cyan))
+                .max(100);
+            frame.render_widget(chart, sections[1]);
+        }
+    }
+
+    if sections[2].height >= 3 {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(" Context-Length Memory Fit Matrix (2k -> 128k) ");
+        if let Some(ref report) = app.fit_report {
+            let header = Row::new(["CONTEXT", "F16 KV", "Q8_0 KV", "Q4_0 KV"]).style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
+            let rows: Vec<Row<'_>> = report
+                .matrix
+                .iter()
+                .skip(app.overview_scroll)
+                .map(|row| {
+                    let ctx_label = if row.ctx_len >= 1024 && row.ctx_len % 1024 == 0 {
+                        format!("{}k", row.ctx_len / 1024)
+                    } else {
+                        row.ctx_len.to_string()
+                    };
+                    let mut cells = Vec::with_capacity(4);
+                    cells.push(Cell::from(ctx_label));
+                    for entry in &row.entries {
+                        cells.push(
+                            Cell::from(format!(
+                                "{} ({})",
+                                fit::format_bytes(entry.total_bytes),
+                                entry.verdict
+                            ))
+                            .style(verdict_style(entry.verdict)),
+                        );
+                    }
+                    Row::new(cells)
+                })
+                .collect();
+            let table = Table::new(
+                rows,
+                [
+                    Constraint::Length(10),
+                    Constraint::Percentage(30),
+                    Constraint::Percentage(30),
+                    Constraint::Percentage(30),
+                ],
+            )
+            .header(header)
+            .block(block);
+            frame.render_widget(table, sections[2]);
+        } else {
+            let msg = app
+                .fit_error
+                .as_deref()
+                .unwrap_or("Memory fit matrix unavailable");
+            let fallback = Paragraph::new(format!("Fit matrix unavailable: {msg}")).block(block);
+            frame.render_widget(fallback, sections[2]);
+        }
     }
 }
 
@@ -1027,5 +1219,41 @@ mod tests {
             app.tensors[app.tensor_filtered[0]].name,
             "blk.0.attn_v.weight"
         );
+    }
+
+    fn buffer_text(terminal: &Terminal<ratatui::backend::TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn renders_overview_tab_with_model_gauge_quants_and_matrix() {
+        let gguf = build_sample_gguf();
+        let opts = FitOptions {
+            ram_gb: Some(16.0),
+            headroom_pct: Some(75.0),
+            ..Default::default()
+        };
+        let app = App::from_gguf(&gguf, Some("sample.gguf".into()), &opts);
+        let backend = ratatui::backend::TestBackend::new(100, 35);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+
+        let text = buffer_text(&terminal);
+        assert!(text.contains("sample-model"));
+        assert!(text.contains("llama"));
+        assert!(text.contains("Host RAM"));
+        assert!(text.contains("F32"));
+        assert!(text.contains("F16 KV"));
+        assert!(text.contains("Q8_0 KV"));
+        assert!(text.contains("Q4_0 KV"));
+        assert!(text.contains("128k"));
     }
 }
