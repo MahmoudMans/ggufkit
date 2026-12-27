@@ -15,7 +15,9 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{BarChart, Block, Borders, Cell, Gauge, Paragraph, Row, Table, Tabs};
+use ratatui::widgets::{
+    BarChart, Block, Borders, Cell, Gauge, Paragraph, Row, Table, TableState, Tabs, Wrap,
+};
 use ratatui::{Frame, Terminal};
 
 use crate::error::Result;
@@ -801,11 +803,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
     if chunks[1].width > 0 && chunks[1].height > 0 {
         match app.active_tab {
             Tab::Overview => draw_overview(frame, chunks[1], app),
-            Tab::Metadata => {
-                let body = Paragraph::new("Metadata KV Browser")
-                    .block(Block::default().borders(Borders::ALL).title(" Metadata "));
-                frame.render_widget(body, chunks[1]);
-            }
+            Tab::Metadata => draw_metadata(frame, chunks[1], app),
             Tab::Tensors => {
                 let body = Paragraph::new("Tensor Breakdown")
                     .block(Block::default().borders(Borders::ALL).title(" Tensors "));
@@ -1025,6 +1023,117 @@ fn draw_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
             let fallback = Paragraph::new(format!("Fit matrix unavailable: {msg}")).block(block);
             frame.render_widget(fallback, sections[2]);
         }
+    }
+}
+
+fn draw_metadata(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let show_preview = app.kv_preview_expanded && !app.kv_filtered.is_empty() && area.height >= 12;
+    let preview_height = if show_preview {
+        (area.height / 3).clamp(5, 12)
+    } else {
+        0
+    };
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3.min(area.height)),
+            Constraint::Min(0),
+            Constraint::Length(preview_height),
+        ])
+        .split(area);
+
+    if sections[0].height > 0 {
+        let search_style = if app.input_mode == InputMode::Search {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        let prompt = if app.input_mode == InputMode::Search {
+            format!("/{}_", app.kv_search)
+        } else if app.kv_search.is_empty() {
+            "press '/' to search keys, types, or values".to_string()
+        } else {
+            format!("/{}", app.kv_search)
+        };
+        let bar = Paragraph::new(format!(
+            "{prompt}   [{} / {} matches]",
+            app.kv_filtered.len(),
+            app.kv_entries.len()
+        ))
+        .style(search_style)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Metadata Search "),
+        );
+        frame.render_widget(bar, sections[0]);
+    }
+
+    if sections[1].height >= 3 {
+        let header = Row::new(["KEY", "TYPE", "VALUE"]).style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+        let rows: Vec<Row<'_>> = app
+            .kv_filtered
+            .iter()
+            .map(|&idx| {
+                let entry = &app.kv_entries[idx];
+                let key_text = if entry.is_expandable {
+                    format!("+ {}", entry.key)
+                } else {
+                    format!("  {}", entry.key)
+                };
+                Row::new([
+                    Cell::from(key_text),
+                    Cell::from(entry.value_type.as_str()),
+                    Cell::from(entry.summary.as_str()),
+                ])
+            })
+            .collect();
+
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Percentage(34),
+                Constraint::Length(10),
+                Constraint::Percentage(56),
+            ],
+        )
+        .header(header)
+        .row_highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Metadata KV Entries (Enter/Space: expand) "),
+        );
+
+        let mut state = TableState::default();
+        if !app.kv_filtered.is_empty() {
+            state.select(Some(app.kv_selected.min(app.kv_filtered.len() - 1)));
+        }
+        frame.render_stateful_widget(table, sections[1], &mut state);
+    }
+
+    if show_preview && sections[2].height >= 3 {
+        let entry_idx = app.kv_filtered[app.kv_selected.min(app.kv_filtered.len() - 1)];
+        let entry = &app.kv_entries[entry_idx];
+        let preview = Paragraph::new(entry.expanded.as_str())
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" Preview: {} ({}) ", entry.key, entry.value_type)),
+            );
+        frame.render_widget(preview, sections[2]);
     }
 }
 
@@ -1255,5 +1364,35 @@ mod tests {
         assert!(text.contains("Q8_0 KV"));
         assert!(text.contains("Q4_0 KV"));
         assert!(text.contains("128k"));
+    }
+
+    #[test]
+    fn renders_metadata_tab_search_and_expandable_array_preview() {
+        let gguf = build_sample_gguf();
+        let mut app = App::from_gguf(&gguf, Some("sample.gguf".into()), &FitOptions::default());
+        app.handle_key(key(KeyCode::Char('2')));
+        app.handle_key(key(KeyCode::Char('/')));
+        for c in "tokenizer".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Enter));
+
+        let backend = ratatui::backend::TestBackend::new(100, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+
+        let text = buffer_text(&terminal);
+        assert!(text.contains("/tokenizer"));
+        assert!(text.contains("1 / 6 matches"));
+        assert!(text.contains("tokenizer.ggml.tokens"));
+        assert!(text.contains("Preview: tokenizer.ggml.tokens"));
+        assert!(text.contains("Array length: 12"));
+
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Esc));
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let cleared = buffer_text(&terminal);
+        assert!(cleared.contains("6 / 6 matches"));
     }
 }
