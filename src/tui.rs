@@ -804,11 +804,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         match app.active_tab {
             Tab::Overview => draw_overview(frame, chunks[1], app),
             Tab::Metadata => draw_metadata(frame, chunks[1], app),
-            Tab::Tensors => {
-                let body = Paragraph::new("Tensor Breakdown")
-                    .block(Block::default().borders(Borders::ALL).title(" Tensors "));
-                frame.render_widget(body, chunks[1]);
-            }
+            Tab::Tensors => draw_tensors(frame, chunks[1], app),
         }
     }
 
@@ -1137,6 +1133,101 @@ fn draw_metadata(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 }
 
+fn draw_tensors(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3.min(area.height)), Constraint::Min(0)])
+        .split(area);
+
+    let filtered_bytes: u64 = app
+        .tensor_filtered
+        .iter()
+        .map(|&idx| app.tensors[idx].size_bytes)
+        .fold(0u64, u64::saturating_add);
+
+    if sections[0].height > 0 {
+        let search_part = if app.input_mode == InputMode::Search {
+            format!("/{}_", app.tensor_search)
+        } else if app.tensor_search.is_empty() {
+            "/:search".to_string()
+        } else {
+            format!("/{}", app.tensor_search)
+        };
+        let style = if app.input_mode == InputMode::Search {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        let controls = Paragraph::new(format!(
+            "{search_part}  |  Sort: {} (s)  |  Layer: {} (l)  |  {} / {} tensors ({})",
+            app.tensor_sort.label(),
+            app.active_layer_filter().label(),
+            app.tensor_filtered.len(),
+            app.tensors.len(),
+            fit::format_bytes(filtered_bytes),
+        ))
+        .style(style)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Tensor Filter & Sort "),
+        );
+        frame.render_widget(controls, sections[0]);
+    }
+
+    if sections[1].height >= 3 {
+        let header = Row::new(["NAME", "SHAPE", "DTYPE", "SIZE", "OFFSET"]).style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+        let rows: Vec<Row<'_>> = app
+            .tensor_filtered
+            .iter()
+            .map(|&idx| {
+                let row = &app.tensors[idx];
+                Row::new([
+                    Cell::from(row.name.as_str()),
+                    Cell::from(row.shape.as_str()),
+                    Cell::from(row.dtype.as_str()),
+                    Cell::from(fit::format_bytes(row.size_bytes)),
+                    Cell::from(format!("0x{:x}", row.offset)),
+                ])
+            })
+            .collect();
+
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Percentage(42),
+                Constraint::Percentage(18),
+                Constraint::Length(10),
+                Constraint::Length(12),
+                Constraint::Length(14),
+            ],
+        )
+        .header(header)
+        .row_highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Tensor Breakdown "),
+        );
+
+        let mut state = TableState::default();
+        if !app.tensor_filtered.is_empty() {
+            state.select(Some(app.tensor_selected.min(app.tensor_filtered.len() - 1)));
+        }
+        frame.render_stateful_widget(table, sections[1], &mut state);
+    }
+}
+
 /// Opens a `.gguf` file and runs the interactive 3-tab `ratatui` inspector.
 pub fn run_tui(path: impl AsRef<Path>) -> Result<()> {
     let path_ref = path.as_ref();
@@ -1394,5 +1485,47 @@ mod tests {
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let cleared = buffer_text(&terminal);
         assert!(cleared.contains("6 / 6 matches"));
+    }
+
+    #[test]
+    fn renders_tensors_tab_with_columns_sort_layer_and_search() {
+        let gguf = build_sample_gguf();
+        let mut app = App::from_gguf(&gguf, Some("sample.gguf".into()), &FitOptions::default());
+        app.handle_key(key(KeyCode::Char('3')));
+
+        let backend = ratatui::backend::TestBackend::new(110, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+
+        let text = buffer_text(&terminal);
+        assert!(text.contains("NAME"));
+        assert!(text.contains("SHAPE"));
+        assert!(text.contains("DTYPE"));
+        assert!(text.contains("SIZE"));
+        assert!(text.contains("OFFSET"));
+        assert!(text.contains("Sort: Offset"));
+        assert!(text.contains("Layer: All"));
+        assert!(text.contains("token_embd.weight"));
+        assert!(text.contains("blk.10.attn_q.weight"));
+
+        // Sort descending by size and filter to blk.2
+        app.handle_key(key(KeyCode::Char('s')));
+        app.handle_key(key(KeyCode::Char('l'))); // Globals
+        app.handle_key(key(KeyCode::Char('l'))); // blk.0
+        app.handle_key(key(KeyCode::Char('l'))); // blk.2
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let filtered_text = buffer_text(&terminal);
+        assert!(filtered_text.contains("Sort: Size desc"));
+        assert!(filtered_text.contains("Layer: blk.2"));
+        assert!(filtered_text.contains("blk.2.attn_k.weight"));
+        assert!(filtered_text.contains("1 / 4 tensors"));
+
+        // Search narrows further
+        app.handle_key(key(KeyCode::Char('/')));
+        for c in "nomatch".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        assert!(buffer_text(&terminal).contains("0 / 4 tensors"));
     }
 }
