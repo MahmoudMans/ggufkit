@@ -779,3 +779,392 @@ fn edge_case_constant_and_zero_blocks_quantize_and_dot_accurately() {
         }
     }
 }
+
+#[test]
+fn vec_dot_resists_intra_block_cancellation_and_q4_k_offset_cancellation() {
+    // 1. Intra-block outlier cancellation inside a single 32-element block:
+    //    x = [1e6, 0.1, ..., 0.1, -1e6], w = [1.0; 32] => exact dot = 3.0.
+    //    Inner f32 accumulation loses ~0.75 (> 1e-4); f64 accumulation preserves full accuracy.
+    let mut x32 = [0.1_f32; 32];
+    x32[0] = 1e6;
+    x32[31] = -1e6;
+    let w32 = [1.0_f32; 32];
+
+    for ggml_type in [GgmlType::F32, GgmlType::F16, GgmlType::Q8_0, GgmlType::Q4_0] {
+        let raw = quantize_matrix(ggml_type, &w32, 32, 1);
+        let fused = vec_dot(ggml_type, &raw, &x32).unwrap();
+        let ref_f64: f64 = dequantize_to_f64(ggml_type, &raw, 32)
+            .iter()
+            .zip(x32.iter())
+            .map(|(&w, &xv)| w * f64::from(xv))
+            .sum();
+        let err = (f64::from(fused) - ref_f64).abs();
+        assert!(
+            err < 1e-4,
+            "{ggml_type} intra-block cancellation error {err:.3e} >= 1e-4 (fused={fused}, ref={ref_f64})"
+        );
+    }
+
+    // 2. Q4_K exact-zero weights (d1 * q == min1) dotted with ordinary non-dyadic activations:
+    //    d = 0.5, sc = 20 => d1 = 10.0; dmin = 1.0, m = 40 => min1 = 40.0; q = 4 => w = 0.0.
+    //    Factored f32 (d1 * sum_q - min1 * sum_x) fails to cancel rounding errors (~0.01..0.1).
+    let zero_w_block = encode_q4_k_block(
+        f16::from_f32(0.5),
+        f16::from_f32(1.0),
+        &[20; 8],
+        &[40; 8],
+        &[4; QK_K],
+    );
+    let x_const = [100.123_f32; QK_K];
+    let fused_zero = vec_dot_q4_k(&zero_w_block, &x_const);
+    assert!(
+        fused_zero.abs() < 1e-4,
+        "Q4_K zero-weight cancellation error: got {fused_zero}, expected 0.0"
+    );
+
+    // Also test Q4_K with huge activation magnitudes where even f64 factored subtraction drifts.
+    let x_huge = [1e15_f32; QK_K];
+    let fused_huge = vec_dot_q4_k(&zero_w_block, &x_huge);
+    assert_eq!(
+        fused_huge, 0.0,
+        "Q4_K zero-weight with huge x should stay exact 0.0, got {fused_huge}"
+    );
+
+    // 3. Q4_K intra-block cancellation across all 8 sub-blocks.
+    let mut x256 = [0.1_f32; QK_K];
+    for j in 0..8 {
+        x256[j * 32] = 1e6;
+        x256[j * 32 + 31] = -1e6;
+    }
+    let w256 = [1.0_f32; QK_K];
+    let q4k_raw = quantize_row_q4_k(&w256).unwrap();
+    let fused_q4k = vec_dot_q4_k(&q4k_raw, &x256);
+    let ref_q4k: f64 = dequantize_to_f64(GgmlType::Q4_K, &q4k_raw, QK_K)
+        .iter()
+        .zip(x256.iter())
+        .map(|(&w, &xv)| w * f64::from(xv))
+        .sum();
+    let err_q4k = (f64::from(fused_q4k) - ref_q4k).abs();
+    assert!(
+        err_q4k < 1e-4,
+        "Q4_K intra-block cancellation error {err_q4k:.3e} >= 1e-4 (fused={fused_q4k}, ref={ref_q4k})"
+    );
+}
+
+#[test]
+fn quantize_saturates_large_finite_scales_and_rejects_non_finite_inputs() {
+    // Large finite inputs that exceed f16::MAX after block scaling must saturate to finite
+    // blocks rather than overflowing d to +/-inf and corrupting dequantization to NaN.
+    for &(val, ty, len) in &[
+        (1e7_f32, GgmlType::Q8_0, QK8_0),
+        (-1e7_f32, GgmlType::Q8_0, QK8_0),
+        (1e6_f32, GgmlType::Q4_0, QK4_0),
+        (-1e6_f32, GgmlType::Q4_0, QK4_0),
+        (1e8_f32, GgmlType::Q4_K, QK_K),
+        (-5e6_f32, GgmlType::Q4_K, QK_K),
+    ] {
+        let src = vec![val; len];
+        let encoded = match ty {
+            GgmlType::Q8_0 => quantize_row_q8_0(&src).unwrap(),
+            GgmlType::Q4_0 => quantize_row_q4_0(&src).unwrap(),
+            GgmlType::Q4_K => quantize_row_q4_k(&src).unwrap(),
+            _ => unreachable!(),
+        };
+        let mut deq = vec![0.0_f32; len];
+        dequantize_row(ty, &encoded, &mut deq).unwrap();
+        assert!(
+            deq.iter().all(|v| v.is_finite() && *v != 0.0),
+            "{ty} large finite input {val} produced non-finite or zero dequant: {:?}",
+            &deq[..4]
+        );
+        assert!(
+            deq.iter().all(|v| v.signum() == val.signum()),
+            "{ty} large finite input {val} flipped sign on dequant: {:?}",
+            &deq[..4]
+        );
+    }
+
+    // Opposite-sign extreme finite floats where f32 (max_v - min_v) would overflow to +inf.
+    let mut extreme_span = vec![-3e38_f32; QK_K];
+    extreme_span[0] = 3e38_f32;
+    let encoded_span = quantize_row_q4_k(&extreme_span).unwrap();
+    let mut deq_span = vec![0.0_f32; QK_K];
+    dequantize_row_q4_k(&encoded_span, &mut deq_span);
+    assert!(
+        deq_span.iter().all(|v| v.is_finite()),
+        "Q4_K extreme finite span produced non-finite output"
+    );
+
+    // Non-finite inputs must be rejected cleanly rather than silently corrupting the block.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut v32 = [0.0_f32; QK8_0];
+        v32[5] = bad;
+        assert!(matches!(
+            quantize_row_q8_0(&v32),
+            Err(GgufError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            quantize_row_q4_0(&v32),
+            Err(GgufError::InvalidArgument(_))
+        ));
+        let mut v256 = [0.0_f32; QK_K];
+        v256[127] = bad;
+        assert!(matches!(
+            quantize_row_q4_k(&v256),
+            Err(GgufError::InvalidArgument(_))
+        ));
+    }
+}
+
+#[test]
+fn softmax_inplace_handles_pos_inf_and_nan_consistently() {
+    let mut with_pos_inf = [f32::INFINITY, 1.0, -2.0];
+    softmax_inplace(&mut with_pos_inf);
+    assert!(
+        with_pos_inf.iter().all(|v| v.is_nan()),
+        "softmax([+inf, 1.0, -2.0]) should produce all NaN consistently, got {with_pos_inf:?}"
+    );
+
+    let mut with_nan = [1.0, f32::NAN, 2.0];
+    softmax_inplace(&mut with_nan);
+    assert!(with_nan.iter().all(|v| v.is_nan()));
+
+    let mut first_nan = [f32::NAN, 1.0, 2.0];
+    softmax_inplace(&mut first_nan);
+    assert!(first_nan.iter().all(|v| v.is_nan()));
+}
+
+#[test]
+fn q8_0_i8_min_subnormal_f16_scales_and_q4_k_exhaustive_6bit_scales() {
+    // 1. Q8_0 signed i8::MIN (-128 / 0x80) and subnormal f16 scale (2^-24).
+    let subnormal_d = f16::from_bits(1);
+    let subnormal_f32 = subnormal_d.to_f32();
+    assert!(subnormal_f32 > 0.0 && subnormal_f32 < 1e-7);
+
+    for d_f16 in [subnormal_d, f16::from_f32(-0.25), f16::from_f32(0.5)] {
+        let mut q8_block = [0u8; Q8_0_BLOCK_BYTES];
+        q8_block[0..2].copy_from_slice(&d_f16.to_le_bytes());
+        for i in 0..QK8_0 {
+            let val: i8 = match i {
+                0 => i8::MIN,
+                1 => i8::MAX,
+                2 => 0,
+                _ => ((i as i32 * 9) % 255 - 128) as i8,
+            };
+            q8_block[2 + i] = val as u8;
+        }
+        let mut deq8 = [0.0_f32; QK8_0];
+        dequantize_row(GgmlType::Q8_0, &q8_block, &mut deq8).unwrap();
+        assert_eq!(deq8[0], d_f16.to_f32() * -128.0);
+        assert_eq!(deq8[1], d_f16.to_f32() * 127.0);
+        assert_eq!(deq8[2], 0.0);
+
+        let x32 = deterministic_weights(QK8_0, 7070, 2.0);
+        let fused8 = vec_dot(GgmlType::Q8_0, &q8_block, &x32).unwrap();
+        let ref8: f64 = dequantize_to_f64(GgmlType::Q8_0, &q8_block, QK8_0)
+            .iter()
+            .zip(x32.iter())
+            .map(|(&w, &xv)| w * f64::from(xv))
+            .sum();
+        assert!(
+            (f64::from(fused8) - ref8).abs() <= 1e-6 * ref8.abs().max(1.0),
+            "Q8_0 d={d_f16}: fused={fused8} ref={ref8}"
+        );
+        assert!((f64::from(fused8) - ref8).abs() < 1e-4);
+
+        // Q4_0 with subnormal / negative scale and all 16 nibble values.
+        let mut q4_block = [0u8; Q4_0_BLOCK_BYTES];
+        q4_block[0..2].copy_from_slice(&d_f16.to_le_bytes());
+        for i in 0..16 {
+            q4_block[2 + i] = (i as u8) | (((15 - i) as u8) << 4);
+        }
+        let fused4 = vec_dot(GgmlType::Q4_0, &q4_block, &x32).unwrap();
+        let ref4: f64 = dequantize_to_f64(GgmlType::Q4_0, &q4_block, QK4_0)
+            .iter()
+            .zip(x32.iter())
+            .map(|(&w, &xv)| w * f64::from(xv))
+            .sum();
+        assert!(
+            (f64::from(fused4) - ref4).abs() <= 1e-6 * ref4.abs().max(1.0),
+            "Q4_0 d={d_f16}: fused={fused4} ref={ref4}"
+        );
+        assert!((f64::from(fused4) - ref4).abs() < 1e-4);
+    }
+
+    // 2. Exhaustive 6-bit scale & min packing/unpacking across all 8 sub-blocks and all 64 values
+    //    (including cross-talk checks when neighboring sub-blocks carry opposite bit patterns).
+    for v in 0u8..64 {
+        let sc = [
+            v,
+            63 - v,
+            v ^ 0x2A,
+            v ^ 0x15,
+            v.wrapping_add(17) & 63,
+            (63 - v) ^ 0x30,
+            v.wrapping_mul(3) & 63,
+            v.wrapping_mul(5).wrapping_add(11) & 63,
+        ];
+        let m = [
+            63 - v,
+            v,
+            v.wrapping_add(7) & 63,
+            v ^ 0x3F,
+            v.wrapping_mul(7).wrapping_add(3) & 63,
+            (v ^ 0x1E) & 63,
+            (63 - v) ^ 0x0F,
+            v,
+        ];
+        let packed = pack_scale_min_k4(&sc, &m);
+        for j in 0..8 {
+            let (got_sc, got_m) = get_scale_min_k4(j, &packed);
+            assert_eq!(got_sc, sc[j], "v={v} j={j} sc mismatch");
+            assert_eq!(got_m, m[j], "v={v} j={j} m mismatch");
+        }
+    }
+
+    // 3. Q4_K with subnormal f16 scales and small non-zero quantization preservation.
+    let sub_k4 = encode_q4_k_block(
+        subnormal_d,
+        subnormal_d,
+        &[1, 15, 31, 63, 2, 18, 45, 62],
+        &[62, 45, 18, 2, 63, 31, 15, 1],
+        &[11; QK_K],
+    );
+    let x256 = deterministic_weights(QK_K, 9191, 1.5);
+    let fused_sub = vec_dot_q4_k(&sub_k4, &x256);
+    let ref_sub: f64 = dequantize_to_f64(GgmlType::Q4_K, &sub_k4, QK_K)
+        .iter()
+        .zip(x256.iter())
+        .map(|(&w, &xv)| w * f64::from(xv))
+        .sum();
+    assert!((f64::from(fused_sub) - ref_sub).abs() < 1e-6);
+
+    // Small non-zero values where max/63 would underflow f16 without subnormal fallback.
+    let small_pos = vec![1e-5_f32; QK_K];
+    let enc_small_pos = quantize_row_q4_k(&small_pos).unwrap();
+    let mut deq_small_pos = vec![0.0_f32; QK_K];
+    dequantize_row_q4_k(&enc_small_pos, &mut deq_small_pos);
+    assert!(
+        deq_small_pos.iter().all(|&v| (v - 1e-5).abs() < 1e-6),
+        "small positive Q4_K block lost precision: got {}",
+        deq_small_pos[0]
+    );
+
+    let small_neg = vec![-1e-6_f32; QK_K];
+    let enc_small_neg = quantize_row_q4_k(&small_neg).unwrap();
+    let mut deq_small_neg = vec![0.0_f32; QK_K];
+    dequantize_row_q4_k(&enc_small_neg, &mut deq_small_neg);
+    assert!(
+        deq_small_neg.iter().all(|&v| (v - (-1e-6)).abs() < 1e-7),
+        "small negative Q4_K block lost precision: got {}",
+        deq_small_neg[0]
+    );
+
+    // 4. Intermediate f32 product overflow prevented by f64 accumulation in vec_dot_f32.
+    let big_w = quantize_row_f32(&[1e20_f32, -1e20]);
+    assert_eq!(
+        vec_dot(GgmlType::F32, &big_w, &[1e20_f32, 1e20]).unwrap(),
+        0.0
+    );
+
+    // 5. Empty slices handled safely across quant dispatchers and rope_inplace.
+    for ty in [
+        GgmlType::F32,
+        GgmlType::F16,
+        GgmlType::Q8_0,
+        GgmlType::Q4_0,
+        GgmlType::Q4_K,
+    ] {
+        let mut empty_dst: [f32; 0] = [];
+        dequantize_row(ty, &[], &mut empty_dst).unwrap();
+        assert_eq!(vec_dot(ty, &[], &[]).unwrap(), 0.0);
+    }
+    assert!(quantize_row_q8_0(&[]).unwrap().is_empty());
+    assert!(quantize_row_q4_0(&[]).unwrap().is_empty());
+    assert!(quantize_row_q4_k(&[]).unwrap().is_empty());
+    let mut empty_rope: [f32; 0] = [];
+    rope_inplace(&mut empty_rope, 10, 64, 10_000.0, RopeMode::Interleaved);
+    rope_inplace(&mut empty_rope, 10, 64, 10_000.0, RopeMode::HalfSplit);
+
+    // 6. silu non-finite extremes and rmsnorm f32::MAX / NaN propagation.
+    assert_eq!(silu(f32::INFINITY), f32::INFINITY);
+    assert!(silu(f32::NAN).is_nan());
+    let mut max_out = [0.0_f32; 4];
+    rmsnorm(&mut max_out, &[f32::MAX; 4], &[1.0; 4], 1e-5);
+    assert!(max_out.iter().all(|&v| (v - 1.0).abs() < 1e-6));
+    let mut nan_out = [0.0_f32; 2];
+    rmsnorm(&mut nan_out, &[f32::NAN, 1.0], &[1.0, 1.0], 1e-5);
+    assert!(nan_out.iter().all(|v| v.is_nan()));
+}
+
+#[test]
+#[should_panic(expected = "positive even head_dim")]
+fn rope_inplace_panics_on_zero_head_dim() {
+    let mut v = [1.0_f32; 4];
+    rope_inplace(&mut v, 0, 0, 10_000.0, RopeMode::Interleaved);
+}
+
+#[test]
+#[should_panic(expected = "positive even head_dim")]
+fn rope_inplace_panics_on_odd_head_dim() {
+    let mut v = [1.0_f32; 6];
+    rope_inplace(&mut v, 1, 3, 10_000.0, RopeMode::HalfSplit);
+}
+
+#[test]
+#[should_panic(expected = "multiple of head_dim")]
+fn rope_inplace_panics_on_non_multiple_vec_len() {
+    let mut v = [1.0_f32; 6];
+    rope_inplace(&mut v, 1, 4, 10_000.0, RopeMode::Interleaved);
+}
+
+#[test]
+#[should_panic(expected = "positive finite freq_base")]
+fn rope_inplace_panics_on_non_positive_freq_base() {
+    let mut v = [1.0_f32; 4];
+    rope_inplace(&mut v, 1, 4, 0.0, RopeMode::Interleaved);
+}
+
+#[test]
+#[should_panic(expected = "non-negative finite eps")]
+fn rmsnorm_panics_on_negative_eps() {
+    let mut out = [0.0_f32; 4];
+    rmsnorm(&mut out, &[1.0; 4], &[1.0; 4], -1e-5);
+}
+
+#[test]
+#[should_panic(expected = "matvec input length")]
+fn matvec_panics_on_input_length_mismatch() {
+    let raw = quantize_row_f32(&[1.0_f32; 8]);
+    let w = QuantTensorRef::new(&raw, GgmlType::F32, 4, 2).unwrap();
+    let mut out = [0.0_f32; 2];
+    matvec(&mut out, w, &[1.0_f32; 3]);
+}
+
+#[test]
+#[should_panic(expected = "swiglu_inplace gate length")]
+fn swiglu_inplace_panics_on_mismatched_lengths() {
+    let mut gate = [1.0_f32; 3];
+    swiglu_inplace(&mut gate, &[1.0_f32; 4]);
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn get_scale_min_k4_panics_on_sub_block_8() {
+    let scales = [0u8; 12];
+    let _ = get_scale_min_k4(8, &scales);
+}
+
+#[test]
+#[should_panic(expected = "exceeds 6-bit max 63")]
+fn pack_scale_min_k4_panics_on_scale_overflow() {
+    let _ = pack_scale_min_k4(&[0, 0, 0, 0, 64, 0, 0, 0], &[0; 8]);
+}
+
+#[test]
+#[should_panic(expected = "exceeds 4-bit max 15")]
+fn encode_q4_k_block_panics_on_quant_overflow() {
+    let mut q = [0u8; QK_K];
+    q[200] = 16;
+    let _ = encode_q4_k_block(f16::ONE, f16::ZERO, &[0; 8], &[0; 8], &q);
+}
