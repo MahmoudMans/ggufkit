@@ -1,7 +1,13 @@
 //! Embedded pure-Rust BPE tokenizer loaded directly from GGUF metadata.
 //!
-//! Supports SentencePiece score-based BPE (`tokenizer.ggml.model = "llama"`),
-//! with `<0xNN>` byte fallback and clean UTF-8 decoding.
+//! Supports both:
+//! - SentencePiece score-based BPE (`tokenizer.ggml.model = "llama"`) with `▁` space markers
+//!   and `<0xNN>` byte fallbacks.
+//! - GPT-2 / Qwen byte-level merge-rank BPE (`tokenizer.ggml.model = "gpt2"`) with the
+//!   standard reversible 256-byte Unicode mapping and lowest-rank-first `merges`.
+//!
+//! Also provides [`StreamingDecoder`] for incremental UTF-8 streaming across multi-byte
+//! codepoints split across consecutive tokens.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -12,11 +18,105 @@ use crate::gguf::{GgufFile, GgufValue};
 /// SentencePiece word-boundary space marker (`U+2581`, Lower One Eighth Block).
 pub const SENTENCEPIECE_SPACE: char = '\u{2581}';
 
+/// Standard GPT-2 / Qwen reversible 256-byte to Unicode scalar lookup table.
+const GPT2_BYTE_TO_CHAR: [char; 256] = build_gpt2_byte_to_char();
+
+/// Inverse lookup table from GPT-2 Unicode codepoint (`0..324`) back to raw byte.
+const GPT2_CHAR_TO_BYTE: [Option<u8>; 324] = build_gpt2_char_to_byte();
+
+const fn build_gpt2_byte_to_char() -> [char; 256] {
+    let mut table = ['\0'; 256];
+    let mut extra: u32 = 0;
+    let mut b: u32 = 0;
+    while b < 256 {
+        let cp = if (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF)
+        {
+            b
+        } else {
+            let v = 256 + extra;
+            extra += 1;
+            v
+        };
+        table[b as usize] = match char::from_u32(cp) {
+            Some(ch) => ch,
+            None => unreachable!(),
+        };
+        b += 1;
+    }
+    table
+}
+
+const fn build_gpt2_char_to_byte() -> [Option<u8>; 324] {
+    let forward = build_gpt2_byte_to_char();
+    let mut inv = [None; 324];
+    let mut b = 0usize;
+    while b < 256 {
+        inv[forward[b] as usize] = Some(b as u8);
+        b += 1;
+    }
+    inv
+}
+
+/// Maps a single raw byte (`0x00..=0xFF`) to its standard GPT-2 / Qwen Unicode character.
+///
+/// Notable mappings:
+/// - `0x20` (`' '`) -> `'Ġ'` (`U+0120`)
+/// - `0x0A` (`'\n'`) -> `'Ċ'` (`U+010A`)
+/// - Printable ASCII `0x21..=0x7E` -> itself
+#[inline]
+pub const fn gpt2_byte_to_char(byte: u8) -> char {
+    GPT2_BYTE_TO_CHAR[byte as usize]
+}
+
+/// Maps a GPT-2 / Qwen Unicode character back to its original raw byte, if it belongs
+/// to the standard 256-entry byte-level BPE alphabet.
+#[inline]
+pub const fn gpt2_char_to_byte(ch: char) -> Option<u8> {
+    let cp = ch as usize;
+    if cp < GPT2_CHAR_TO_BYTE.len() {
+        GPT2_CHAR_TO_BYTE[cp]
+    } else {
+        None
+    }
+}
+
+/// Encodes an arbitrary byte slice into its GPT-2 / Qwen byte-level Unicode string.
+pub fn gpt2_bytes_to_unicode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(gpt2_byte_to_char(b));
+    }
+    out
+}
+
+/// Decodes a GPT-2 / Qwen byte-level Unicode string back into raw bytes.
+///
+/// Any character outside the 256-entry GPT-2 alphabet (for example in custom/user-defined
+/// tokens) is appended directly as its UTF-8 bytes.
+pub fn gpt2_unicode_to_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    append_gpt2_unicode_bytes(text, &mut out);
+    out
+}
+
+fn append_gpt2_unicode_bytes(text: &str, dst: &mut Vec<u8>) {
+    for ch in text.chars() {
+        if let Some(byte) = gpt2_char_to_byte(ch) {
+            dst.push(byte);
+        } else {
+            let mut buf = [0u8; 4];
+            dst.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+}
+
 /// Supported embedded GGUF tokenizer model families (`tokenizer.ggml.model`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenizerModel {
     /// SentencePiece score-based BPE (`"llama"`).
     SentencePiece,
+    /// GPT-2 / Qwen / SmolLM2 byte-level merge-rank BPE (`"gpt2"`).
+    Gpt2,
 }
 
 impl TokenizerModel {
@@ -24,6 +124,31 @@ impl TokenizerModel {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SentencePiece => "llama",
+            Self::Gpt2 => "gpt2",
+        }
+    }
+}
+
+/// Optional GPT-2/Qwen pre-tokenization mode derived from `tokenizer.ggml.pre`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Gpt2PreTokenizer {
+    /// No pre-tokenization: run byte-level BPE over the entire input directly.
+    None,
+    /// GPT-2 style splitting (keeps multi-digit numbers together).
+    Gpt2,
+    /// Qwen2 / SmolLM style splitting (splits individual digits `\p{N}`).
+    Qwen2,
+    /// Llama-3 BPE style splitting (groups up to 3 digits `\p{N}{1,3}`).
+    Llama3,
+}
+
+impl Gpt2PreTokenizer {
+    fn from_pre_key(pre: Option<&str>) -> Self {
+        match pre {
+            Some("qwen2" | "smollm") => Self::Qwen2,
+            Some("llama-bpe" | "llama3") => Self::Llama3,
+            Some("gpt-2" | "default") => Self::Gpt2,
+            _ => Self::None,
         }
     }
 }
@@ -82,8 +207,10 @@ impl TokenType {
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
     model: TokenizerModel,
+    gpt2_pre: Gpt2PreTokenizer,
     tokens: Vec<String>,
     scores: Vec<f32>,
+    merges: HashMap<String, usize>,
     token_types: Vec<TokenType>,
     bpe_token_to_id: HashMap<String, usize>,
     spm_byte_tokens: [Option<usize>; 256],
@@ -100,16 +227,26 @@ impl Tokenizer {
         let model_name = gguf.metadata_str("tokenizer.ggml.model")?;
         let model = match model_name {
             "llama" => TokenizerModel::SentencePiece,
-            "gpt2" => {
-                return Err(GgufError::NotYetImplemented(
-                    "gpt2 byte-level BPE tokenizer",
-                ));
-            }
+            "gpt2" => TokenizerModel::Gpt2,
             other => {
                 return Err(GgufError::Tokenizer(format!(
                     "unsupported tokenizer.ggml.model: '{other}' (expected \"llama\" or \"gpt2\")"
                 )));
             }
+        };
+
+        let pre_str = match gguf.get_metadata("tokenizer.ggml.pre") {
+            Some(val) => Some(val.as_str().ok_or_else(|| GgufError::InvalidMetadataType {
+                key: "tokenizer.ggml.pre".to_string(),
+                expected: "STRING",
+                actual: val.value_type().to_string(),
+            })?),
+            None => None,
+        };
+        let gpt2_pre = if model == TokenizerModel::Gpt2 {
+            Gpt2PreTokenizer::from_pre_key(pre_str)
+        } else {
+            Gpt2PreTokenizer::None
         };
 
         let tokens = read_required_string_array(gguf, "tokenizer.ggml.tokens")?;
@@ -159,16 +296,19 @@ impl Tokenizer {
             None => vec![0.0_f32; vocab_size],
         };
 
-        // Validate optional `tokenizer.ggml.merges` type if present.
-        if let Some(val) = gguf.get_metadata("tokenizer.ggml.merges") {
-            if val.as_string_array().is_none() {
-                return Err(GgufError::InvalidMetadataType {
-                    key: "tokenizer.ggml.merges".to_string(),
-                    expected: "ARRAY<STRING>",
-                    actual: val.value_type().to_string(),
-                });
+        let raw_merges = match gguf.get_metadata("tokenizer.ggml.merges") {
+            Some(val) => {
+                let arr = val
+                    .as_string_array()
+                    .ok_or_else(|| GgufError::InvalidMetadataType {
+                        key: "tokenizer.ggml.merges".to_string(),
+                        expected: "ARRAY<STRING>",
+                        actual: val.value_type().to_string(),
+                    })?;
+                arr.into_iter().map(str::to_string).collect::<Vec<_>>()
             }
-        }
+            None => Vec::new(),
+        };
 
         let token_types = match gguf.get_metadata("tokenizer.ggml.token_type") {
             Some(val) => {
@@ -210,19 +350,21 @@ impl Tokenizer {
         };
 
         let mut spm_byte_tokens = [None; 256];
-        // Prefer explicitly typed `TokenType::Byte` entries first.
-        for (id, (piece, &tt)) in tokens.iter().zip(token_types.iter()).enumerate() {
-            if tt == TokenType::Byte {
-                if let Some(byte) = parse_spm_byte_token(piece) {
-                    spm_byte_tokens[byte as usize].get_or_insert(id);
+        if model == TokenizerModel::SentencePiece {
+            // Prefer explicitly typed `TokenType::Byte` entries first.
+            for (id, (piece, &tt)) in tokens.iter().zip(token_types.iter()).enumerate() {
+                if tt == TokenType::Byte {
+                    if let Some(byte) = parse_spm_byte_token(piece) {
+                        spm_byte_tokens[byte as usize].get_or_insert(id);
+                    }
                 }
             }
-        }
-        // Fallback: if any `<0xNN>` byte slot is unset and token_type was not explicitly Byte.
-        for (id, (piece, &tt)) in tokens.iter().zip(token_types.iter()).enumerate() {
-            if !matches!(tt, TokenType::Control | TokenType::Unused) {
-                if let Some(byte) = parse_spm_byte_token(piece) {
-                    spm_byte_tokens[byte as usize].get_or_insert(id);
+            // Fallback: if any `<0xNN>` byte slot is unset and token_type was not explicitly Byte.
+            for (id, (piece, &tt)) in tokens.iter().zip(token_types.iter()).enumerate() {
+                if !matches!(tt, TokenType::Control | TokenType::Unused) {
+                    if let Some(byte) = parse_spm_byte_token(piece) {
+                        spm_byte_tokens[byte as usize].get_or_insert(id);
+                    }
                 }
             }
         }
@@ -239,10 +381,37 @@ impl Tokenizer {
             }
         }
 
+        // Build GPT-2 merge-rank lookup (lowest rank = highest merge priority).
+        let mut merges = HashMap::new();
+        if model == TokenizerModel::Gpt2 && !raw_merges.is_empty() {
+            merges.reserve(raw_merges.len());
+            let mut merged_buf = String::new();
+            for (rank, entry) in raw_merges.into_iter().enumerate() {
+                let Some((left, right)) = entry.split_once(' ') else {
+                    return Err(GgufError::Tokenizer(format!(
+                        "invalid tokenizer.ggml.merges entry at index {rank}: {entry:?} (expected \"<left> <right>\")"
+                    )));
+                };
+                if left.is_empty() || right.is_empty() {
+                    return Err(GgufError::Tokenizer(format!(
+                        "invalid tokenizer.ggml.merges entry at index {rank}: {entry:?} (empty merge side)"
+                    )));
+                }
+                merged_buf.clear();
+                merged_buf.push_str(left);
+                merged_buf.push_str(right);
+                if bpe_token_to_id.contains_key(&merged_buf) {
+                    merges.entry(entry).or_insert(rank);
+                }
+            }
+        }
+
         Ok(Self {
             model,
+            gpt2_pre,
             tokens,
             scores,
+            merges,
             token_types,
             bpe_token_to_id,
             spm_byte_tokens,
@@ -254,7 +423,7 @@ impl Tokenizer {
         })
     }
 
-    /// Returns the tokenizer model family (`SentencePiece`).
+    /// Returns the tokenizer model family (`SentencePiece` or `Gpt2`).
     pub const fn model(&self) -> TokenizerModel {
         self.model
     }
@@ -262,6 +431,11 @@ impl Tokenizer {
     /// Returns the total vocabulary size.
     pub fn vocab_size(&self) -> usize {
         self.tokens.len()
+    }
+
+    /// Returns the number of active GPT-2 merge rules loaded from `tokenizer.ggml.merges`.
+    pub fn merge_count(&self) -> usize {
+        self.merges.len()
     }
 
     /// Returns the beginning-of-sequence token ID, if configured.
@@ -318,16 +492,44 @@ impl Tokenizer {
 
         match self.model {
             TokenizerModel::SentencePiece => self.encode_sentencepiece(text, &mut out)?,
+            TokenizerModel::Gpt2 => self.encode_gpt2_text(text, &mut out)?,
         }
         Ok(out)
     }
 
-    /// Decodes a sequence of token IDs into a UTF-8 string.
+    /// Encodes an arbitrary byte slice into token IDs (useful for testing all 256 byte values
+    /// in GPT-2 byte-level BPE or raw byte fallback in SentencePiece).
+    pub fn encode_bytes(&self, bytes: &[u8], add_bos: bool) -> Result<Vec<usize>> {
+        let mut out = Vec::new();
+        if add_bos {
+            if let Some(bos) = self.bos_token_id {
+                out.push(bos);
+            }
+        }
+        if bytes.is_empty() {
+            return Ok(out);
+        }
+
+        match self.model {
+            TokenizerModel::Gpt2 => self.encode_gpt2_chunk(bytes, &mut out)?,
+            TokenizerModel::SentencePiece => {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    self.encode_sentencepiece(text, &mut out)?;
+                } else {
+                    for &byte in bytes {
+                        self.push_spm_byte_fallback(byte, &mut out)?;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Decodes a sequence of token IDs into raw bytes.
     ///
-    /// Skips control/unused tokens, reverses `▁` space markers and `<0xNN>` byte fallbacks,
-    /// strips a single leading SentencePiece dummy space when `add_space_prefix` is enabled,
-    /// and replaces any invalid byte sequences with `U+FFFD`.
-    pub fn decode(&self, tokens: &[usize]) -> Result<String> {
+    /// Skips control/unused tokens and reverses SentencePiece `▁`/`<0xNN>` or GPT-2
+    /// byte-to-unicode mappings without performing lossy UTF-8 replacement.
+    pub fn decode_to_bytes(&self, tokens: &[usize]) -> Result<Vec<u8>> {
         let mut raw_bytes = Vec::new();
         let mut strip_dummy_space = false;
         let mut seen_non_control = false;
@@ -355,12 +557,25 @@ impl Tokenizer {
             self.append_token_bytes(token_id, &mut raw_bytes)?;
         }
 
-        let start = if strip_dummy_space && raw_bytes.first() == Some(&b' ') {
-            1
-        } else {
-            0
-        };
-        Ok(String::from_utf8_lossy(&raw_bytes[start..]).into_owned())
+        if strip_dummy_space && raw_bytes.first() == Some(&b' ') {
+            raw_bytes.remove(0);
+        }
+        Ok(raw_bytes)
+    }
+
+    /// Decodes a sequence of token IDs into a UTF-8 string.
+    ///
+    /// Skips control/unused tokens, reverses `▁`/`Ġ`/`Ċ` markers and `<0xNN>` byte fallbacks,
+    /// strips a single leading SentencePiece dummy space when `add_space_prefix` is enabled,
+    /// and replaces any invalid byte sequences with `U+FFFD`.
+    pub fn decode(&self, tokens: &[usize]) -> Result<String> {
+        let raw_bytes = self.decode_to_bytes(tokens)?;
+        Ok(String::from_utf8_lossy(&raw_bytes).into_owned())
+    }
+
+    /// Creates a [`StreamingDecoder`] bound to this tokenizer for incremental UTF-8 streaming.
+    pub fn streaming_decoder(&self) -> StreamingDecoder<'_> {
+        StreamingDecoder::new(self)
     }
 
     /// Appends the raw decoded bytes for a single token into `dst`.
@@ -395,8 +610,25 @@ impl Tokenizer {
                     }
                 }
             }
+            TokenizerModel::Gpt2 => {
+                append_gpt2_unicode_bytes(piece, dst);
+            }
         }
         Ok(())
+    }
+
+    fn push_spm_byte_fallback(&self, byte: u8, out: &mut Vec<usize>) -> Result<()> {
+        if let Some(byte_id) = self.spm_byte_tokens[byte as usize] {
+            out.push(byte_id);
+            Ok(())
+        } else if let Some(unk_id) = self.unk_token_id {
+            out.push(unk_id);
+            Ok(())
+        } else {
+            Err(GgufError::Tokenizer(format!(
+                "no vocabulary token or <0x{byte:02X}> byte fallback in tokenizer"
+            )))
+        }
     }
 
     fn encode_sentencepiece(&self, text: &str, out: &mut Vec<usize>) -> Result<()> {
@@ -447,7 +679,6 @@ impl Tokenizer {
                 continue;
             }
 
-            // Merge `right` into `left`.
             let merged_next = right_sym.next;
             symbols[bigram.left].len += right_sym.len;
             symbols[bigram.left].next = merged_next;
@@ -456,7 +687,6 @@ impl Tokenizer {
                 symbols[next_idx].prev = Some(bigram.left);
             }
 
-            // Enqueue newly formed adjacent bigrams.
             if let Some(prev_idx) = symbols[bigram.left].prev {
                 self.try_push_spm_bigram(&escaped, &symbols, prev_idx, bigram.left, &mut queue);
             }
@@ -465,7 +695,6 @@ impl Tokenizer {
             }
         }
 
-        // Walk surviving symbols and emit token IDs (falling back to `<0xNN>` byte tokens).
         let mut cursor = Some(0usize);
         while let Some(idx) = cursor {
             let sym = symbols[idx];
@@ -478,15 +707,7 @@ impl Tokenizer {
                 out.push(id);
             } else {
                 for &byte in slice.as_bytes() {
-                    if let Some(byte_id) = self.spm_byte_tokens[byte as usize] {
-                        out.push(byte_id);
-                    } else if let Some(unk_id) = self.unk_token_id {
-                        out.push(unk_id);
-                    } else {
-                        return Err(GgufError::Tokenizer(format!(
-                            "no vocabulary token or <0x{byte:02X}> byte fallback for symbol {slice:?}"
-                        )));
-                    }
+                    self.push_spm_byte_fallback(byte, out)?;
                 }
             }
         }
@@ -518,6 +739,363 @@ impl Tokenizer {
             });
         }
     }
+
+    fn encode_gpt2_text(&self, text: &str, out: &mut Vec<usize>) -> Result<()> {
+        if self.gpt2_pre == Gpt2PreTokenizer::None {
+            return self.encode_gpt2_chunk(text.as_bytes(), out);
+        }
+        for chunk in pretokenize_gpt2(text, self.gpt2_pre) {
+            self.encode_gpt2_chunk(chunk.as_bytes(), out)?;
+        }
+        Ok(())
+    }
+
+    fn encode_gpt2_chunk(&self, chunk: &[u8], out: &mut Vec<usize>) -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+
+        let mut encoded = String::with_capacity(chunk.len() * 2);
+        let mut symbols: Vec<Symbol> = Vec::with_capacity(chunk.len());
+        for &byte in chunk {
+            let start = encoded.len();
+            let ch = gpt2_byte_to_char(byte);
+            encoded.push(ch);
+            let idx = symbols.len();
+            symbols.push(Symbol {
+                start,
+                len: ch.len_utf8(),
+                prev: idx.checked_sub(1),
+                next: None,
+            });
+            if idx > 0 {
+                symbols[idx - 1].next = Some(idx);
+            }
+        }
+
+        if !self.merges.is_empty() && symbols.len() > 1 {
+            let mut queue: BinaryHeap<BpeBigram> = BinaryHeap::new();
+            let mut pair_buf = String::new();
+            for i in 0..symbols.len() - 1 {
+                self.try_push_bpe_bigram(&encoded, &symbols, i, i + 1, &mut pair_buf, &mut queue);
+            }
+
+            while let Some(bigram) = queue.pop() {
+                let left_sym = symbols[bigram.left];
+                let right_sym = symbols[bigram.right];
+                if left_sym.len == 0
+                    || right_sym.len == 0
+                    || left_sym.next != Some(bigram.right)
+                    || left_sym.len + right_sym.len != bigram.size
+                {
+                    continue;
+                }
+
+                let merged_next = right_sym.next;
+                symbols[bigram.left].len += right_sym.len;
+                symbols[bigram.left].next = merged_next;
+                symbols[bigram.right].len = 0;
+                if let Some(next_idx) = merged_next {
+                    symbols[next_idx].prev = Some(bigram.left);
+                }
+
+                if let Some(prev_idx) = symbols[bigram.left].prev {
+                    self.try_push_bpe_bigram(
+                        &encoded,
+                        &symbols,
+                        prev_idx,
+                        bigram.left,
+                        &mut pair_buf,
+                        &mut queue,
+                    );
+                }
+                if let Some(next_idx) = merged_next {
+                    self.try_push_bpe_bigram(
+                        &encoded,
+                        &symbols,
+                        bigram.left,
+                        next_idx,
+                        &mut pair_buf,
+                        &mut queue,
+                    );
+                }
+            }
+        }
+
+        let mut cursor = Some(0usize);
+        while let Some(idx) = cursor {
+            let sym = symbols[idx];
+            cursor = sym.next;
+            if sym.len == 0 {
+                continue;
+            }
+            let slice = &encoded[sym.start..sym.start + sym.len];
+            if let Some(&id) = self.bpe_token_to_id.get(slice) {
+                out.push(id);
+            } else if let Some(unk_id) = self.unk_token_id {
+                out.push(unk_id);
+            } else {
+                return Err(GgufError::Tokenizer(format!(
+                    "GPT-2 byte-level symbol {slice:?} not found in vocabulary"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn try_push_bpe_bigram(
+        &self,
+        encoded: &str,
+        symbols: &[Symbol],
+        left: usize,
+        right: usize,
+        pair_buf: &mut String,
+        queue: &mut BinaryHeap<BpeBigram>,
+    ) {
+        let l = symbols[left];
+        let r = symbols[right];
+        if l.len == 0 || r.len == 0 {
+            return;
+        }
+        let left_str = &encoded[l.start..l.start + l.len];
+        let right_str = &encoded[r.start..r.start + r.len];
+        pair_buf.clear();
+        pair_buf.push_str(left_str);
+        pair_buf.push(' ');
+        pair_buf.push_str(right_str);
+        if let Some(&rank) = self.merges.get(pair_buf.as_str()) {
+            queue.push(BpeBigram {
+                left,
+                right,
+                rank,
+                size: l.len + r.len,
+            });
+        }
+    }
+}
+
+/// Incremental UTF-8 token decoder that buffers incomplete multi-byte UTF-8 sequences
+/// across consecutive tokens and emits valid UTF-8 strings as soon as codepoints complete.
+#[derive(Debug, Clone)]
+pub struct StreamingDecoder<'a> {
+    tokenizer: &'a Tokenizer,
+    pending: Vec<u8>,
+}
+
+impl<'a> StreamingDecoder<'a> {
+    /// Creates a new streaming UTF-8 decoder backed by `tokenizer`.
+    pub fn new(tokenizer: &'a Tokenizer) -> Self {
+        Self {
+            tokenizer,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Feeds one generated `token_id` and immediately returns any newly completed valid UTF-8 text.
+    ///
+    /// Incomplete trailing multi-byte UTF-8 prefixes (1–3 bytes) remain buffered until subsequent
+    /// tokens supply the remaining continuation bytes or [`Self::flush`] is called on EOS.
+    pub fn push(&mut self, token_id: usize) -> Result<String> {
+        self.tokenizer
+            .append_token_bytes(token_id, &mut self.pending)?;
+        Ok(self.drain_utf8(false))
+    }
+
+    /// Flushes any remaining buffered bytes on end-of-stream (EOS), replacing incomplete UTF-8
+    /// sequences with `U+FFFD` (`\u{FFFD}`) and clearing the internal buffer.
+    pub fn flush(&mut self) -> String {
+        self.drain_utf8(true)
+    }
+
+    /// Returns `true` if incomplete UTF-8 bytes are currently buffered waiting for more tokens.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Discards any buffered incomplete bytes without emitting output.
+    pub fn reset(&mut self) {
+        self.pending.clear();
+    }
+
+    fn drain_utf8(&mut self, flush: bool) -> String {
+        let mut emitted = String::new();
+        while !self.pending.is_empty() {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    emitted.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let prefix = std::str::from_utf8(&self.pending[..valid_up_to])
+                            .expect("valid_up_to prefix is guaranteed valid UTF-8");
+                        emitted.push_str(prefix);
+                        self.pending.drain(..valid_up_to);
+                        continue;
+                    }
+                    match err.error_len() {
+                        Some(bad_len) => {
+                            emitted.push(char::REPLACEMENT_CHARACTER);
+                            self.pending.drain(..bad_len);
+                        }
+                        None => {
+                            if flush {
+                                emitted.push(char::REPLACEMENT_CHARACTER);
+                                self.pending.clear();
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        emitted
+    }
+}
+
+/// Lossless pure-Rust pre-tokenizer matching GPT-2 / Qwen2 / Llama-3 regex splitting rules
+/// when `tokenizer.ggml.pre` is set. Every byte of `text` belongs to exactly one output slice.
+fn pretokenize_gpt2(text: &str, mode: Gpt2PreTokenizer) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut pos = 0usize;
+    let len = text.len();
+
+    while pos < len {
+        let rest = &text[pos..];
+
+        // 1. English contractions: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if let Some(clen) = match_contraction(rest) {
+            chunks.push(&text[pos..pos + clen]);
+            pos += clen;
+            continue;
+        }
+
+        let mut chars = rest.char_indices();
+        let (_, first) = chars
+            .next()
+            .expect("pos < len guarantees at least one char");
+        let first_end = first.len_utf8();
+
+        // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+        if first.is_alphabetic() {
+            let end = take_while_end(rest, first_end, char::is_alphabetic);
+            chunks.push(&text[pos..pos + end]);
+            pos += end;
+            continue;
+        }
+        if first != '\r' && first != '\n' && !first.is_numeric() {
+            if let Some((_, second)) = chars.clone().next() {
+                if second.is_alphabetic() {
+                    let end =
+                        take_while_end(rest, first_end + second.len_utf8(), char::is_alphabetic);
+                    chunks.push(&text[pos..pos + end]);
+                    pos += end;
+                    continue;
+                }
+            }
+        }
+
+        // 3. Numbers: \p{N} (Qwen2/SmolLM), \p{N}{1,3} (Llama3), or \p{N}+ (GPT-2)
+        if first.is_numeric() {
+            let max_digits = match mode {
+                Gpt2PreTokenizer::Qwen2 => 1,
+                Gpt2PreTokenizer::Llama3 => 3,
+                Gpt2PreTokenizer::Gpt2 | Gpt2PreTokenizer::None => usize::MAX,
+            };
+            let mut end = first_end;
+            for (count, (idx, ch)) in (1usize..).zip(rest[first_end..].char_indices()) {
+                if count >= max_digits || !ch.is_numeric() {
+                    break;
+                }
+                end = first_end + idx + ch.len_utf8();
+            }
+            chunks.push(&text[pos..pos + end]);
+            pos += end;
+            continue;
+        }
+
+        // 4. Punctuation: " ?[^\s\p{L}\p{N}]+[\r\n]*"
+        let punct_start = if first == ' ' {
+            match chars.clone().next() {
+                Some((_, next_ch)) if is_punct_or_symbol(next_ch) => Some(first_end),
+                _ => None,
+            }
+        } else if is_punct_or_symbol(first) {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(pstart) = punct_start {
+            let mut end = take_while_end(rest, pstart, is_punct_or_symbol);
+            end = take_while_end(rest, end, |c| c == '\r' || c == '\n');
+            chunks.push(&text[pos..pos + end]);
+            pos += end;
+            continue;
+        }
+
+        // 5. Whitespace + newlines: \s*[\r\n]+  or  \s+(?!\S)  or  \s+
+        let ws_end = take_while_end(rest, 0, char::is_whitespace);
+        debug_assert!(ws_end > 0, "remaining character must be whitespace");
+        let ws_slice = &rest[..ws_end];
+        if let Some(last_nl_idx) = ws_slice.rfind(['\r', '\n']) {
+            let nl_end = last_nl_idx + 1;
+            chunks.push(&text[pos..pos + nl_end]);
+            pos += nl_end;
+            continue;
+        }
+        // If whitespace is followed by non-whitespace and has >= 2 whitespace chars,
+        // leave the final whitespace char so it can attach to the next word/punctuation.
+        if ws_end < rest.len() {
+            if let Some((last_ws_start, _)) = ws_slice.char_indices().last() {
+                if last_ws_start > 0 {
+                    chunks.push(&text[pos..pos + last_ws_start]);
+                    pos += last_ws_start;
+                    continue;
+                }
+            }
+        }
+        chunks.push(&text[pos..pos + ws_end]);
+        pos += ws_end;
+    }
+
+    chunks
+}
+
+#[inline]
+fn is_punct_or_symbol(ch: char) -> bool {
+    !ch.is_whitespace() && !ch.is_alphabetic() && !ch.is_numeric()
+}
+
+fn take_while_end(s: &str, start: usize, pred: fn(char) -> bool) -> usize {
+    let mut end = start;
+    for (idx, ch) in s[start..].char_indices() {
+        if !pred(ch) {
+            break;
+        }
+        end = start + idx + ch.len_utf8();
+    }
+    end
+}
+
+fn match_contraction(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'\'') || bytes.len() < 2 {
+        return None;
+    }
+    let b1 = bytes[1].to_ascii_lowercase();
+    if matches!(b1, b's' | b't' | b'm' | b'd') {
+        return Some(2);
+    }
+    if bytes.len() >= 3 {
+        let b2 = bytes[2].to_ascii_lowercase();
+        if matches!((b1, b2), (b'r', b'e') | (b'v', b'e') | (b'l', b'l')) {
+            return Some(3);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -554,6 +1132,32 @@ impl Ord for SpmBigram {
     fn cmp(&self, other: &Self) -> Ordering {
         self.score
             .total_cmp(&other.score)
+            .then_with(|| other.left.cmp(&self.left))
+            .then_with(|| other.right.cmp(&self.right))
+            .then_with(|| self.size.cmp(&other.size))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BpeBigram {
+    left: usize,
+    right: usize,
+    rank: usize,
+    size: usize,
+}
+
+impl PartialOrd for BpeBigram {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BpeBigram {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Lower merge rank has higher priority; break ties left-to-right.
+        other
+            .rank
+            .cmp(&self.rank)
             .then_with(|| other.left.cmp(&self.left))
             .then_with(|| other.right.cmp(&self.right))
             .then_with(|| self.size.cmp(&other.size))
@@ -705,21 +1309,16 @@ mod tests {
         let mut scores = Vec::new();
         let mut types = Vec::new();
 
-        // 0: <unk>, 1: <s>, 2: </s>
         for (tok, tt) in [("<unk>", 2), ("<s>", 3), ("</s>", 3)] {
             tokens.push(GgufValue::String(tok.to_string()));
             scores.push(GgufValue::Float32(0.0));
             types.push(GgufValue::Int32(tt));
         }
-
-        // 3..259: <0x00>..=<0xFF> byte tokens
         for b in 0u8..=255 {
             tokens.push(GgufValue::String(format!("<0x{b:02X}>")));
             scores.push(GgufValue::Float32(0.0));
             types.push(GgufValue::Int32(6));
         }
-
-        // Single-char normal tokens: ▁ and printable ASCII
         tokens.push(GgufValue::String(SENTENCEPIECE_SPACE.to_string()));
         scores.push(GgufValue::Float32(-10.0));
         types.push(GgufValue::Int32(1));
@@ -728,7 +1327,6 @@ mod tests {
             scores.push(GgufValue::Float32(-10.0));
             types.push(GgufValue::Int32(1));
         }
-
         for &(piece, score) in extra {
             tokens.push(GgufValue::String(piece.to_string()));
             scores.push(GgufValue::Float32(score));
@@ -752,6 +1350,51 @@ mod tests {
         Tokenizer::from_gguf(&gguf).expect("spm tokenizer should load")
     }
 
+    fn build_gpt2_tokenizer(
+        extra_tokens: &[&str],
+        merges: &[&str],
+        pre: Option<&str>,
+    ) -> Tokenizer {
+        let mut tokens = Vec::new();
+        let mut types = Vec::new();
+
+        // 0..256: all 256 byte-to-unicode single-byte tokens
+        for b in 0u8..=255 {
+            tokens.push(GgufValue::String(gpt2_byte_to_char(b).to_string()));
+            types.push(GgufValue::Int32(1));
+        }
+        for &tok in extra_tokens {
+            tokens.push(GgufValue::String(tok.to_string()));
+            types.push(GgufValue::Int32(1));
+        }
+        let bos_id = tokens.len() as u32;
+        tokens.push(GgufValue::String("<|im_start|>".to_string()));
+        types.push(GgufValue::Int32(3));
+        let eos_id = tokens.len() as u32;
+        tokens.push(GgufValue::String("<|endoftext|>".to_string()));
+        types.push(GgufValue::Int32(3));
+
+        let merge_vals: Vec<GgufValue> = merges
+            .iter()
+            .map(|m| GgufValue::String((*m).to_string()))
+            .collect();
+
+        let mut kvs = vec![
+            ("tokenizer.ggml.model", GgufValue::String("gpt2".into())),
+            ("tokenizer.ggml.tokens", GgufValue::Array(tokens)),
+            ("tokenizer.ggml.token_type", GgufValue::Array(types)),
+            ("tokenizer.ggml.merges", GgufValue::Array(merge_vals)),
+            ("tokenizer.ggml.bos_token_id", GgufValue::Uint32(bos_id)),
+            ("tokenizer.ggml.eos_token_id", GgufValue::Uint32(eos_id)),
+            ("tokenizer.ggml.add_bos_token", GgufValue::Bool(false)),
+        ];
+        if let Some(p) = pre {
+            kvs.push(("tokenizer.ggml.pre", GgufValue::String(p.to_string())));
+        }
+        let gguf = build_gguf_with_kvs(kvs);
+        Tokenizer::from_gguf(&gguf).expect("gpt2 tokenizer should load")
+    }
+
     #[test]
     fn sentencepiece_merges_highest_score_first_and_round_trips_spaces_and_emojis() {
         let tok = build_spm_tokenizer(
@@ -766,7 +1409,6 @@ mod tests {
                 ("▁wor", -1.8),
                 ("▁worl", -1.4),
                 ("▁world", -0.6),
-                // Score ordering check: "bc" (-0.2) beats "ab" (-1.0)
                 ("ab", -1.0),
                 ("bc", -0.2),
             ],
@@ -778,7 +1420,6 @@ mod tests {
         assert_eq!(pieces, vec!["<s>", "▁hello", "▁world", "!"]);
         assert_eq!(tok.decode(&ids).unwrap(), "hello world!");
 
-        // Score priority test: on "abc", "bc" (-0.2) merges before "ab" (-1.0).
         let abc_ids = tok.encode("abc", false).unwrap();
         let abc_pieces: Vec<&str> = abc_ids
             .iter()
@@ -787,7 +1428,6 @@ mod tests {
         assert_eq!(abc_pieces, vec!["▁", "a", "bc"]);
         assert_eq!(tok.decode(&abc_ids).unwrap(), "abc");
 
-        // Emoji falls back to <0xNN> byte tokens and decodes back losslessly.
         let emoji_ids = tok.encode("hello 🚀!", false).unwrap();
         let emoji_pieces: Vec<&str> = emoji_ids
             .iter()
@@ -799,7 +1439,6 @@ mod tests {
         );
         assert_eq!(tok.decode(&emoji_ids).unwrap(), "hello 🚀!");
 
-        // Literal "<0x41>" must NOT merge into byte token <0x41> ('A').
         let literal_ids = tok.encode("<0x41>", false).unwrap();
         assert_eq!(tok.decode(&literal_ids).unwrap(), "<0x41>");
     }
@@ -811,12 +1450,10 @@ mod tests {
         assert_eq!(tok.encode("", true).unwrap(), vec![1]);
         assert_eq!(tok.decode(&[1, 2]).unwrap(), "");
 
-        // Tie-breaking on "aaa": leftmost pair (0, 1) merges first -> ["aa", "a"].
         let aaa = tok.encode("aaa", false).unwrap();
         let aaa_pieces: Vec<&str> = aaa.iter().map(|&id| tok.token_piece(id).unwrap()).collect();
         assert_eq!(aaa_pieces, vec!["aa", "a"]);
 
-        // Reject out-of-bounds bos_token_id and NaN scores.
         let bad_bos = build_gguf_with_kvs(vec![
             ("tokenizer.ggml.model", GgufValue::String("llama".into())),
             (
@@ -845,5 +1482,84 @@ mod tests {
             Tokenizer::from_gguf(&nan_scores),
             Err(GgufError::Tokenizer(_))
         ));
+    }
+
+    #[test]
+    fn gpt2_byte_unicode_table_is_bijective_and_matches_standard_markers() {
+        assert_eq!(gpt2_byte_to_char(0x20), 'Ġ');
+        assert_eq!(gpt2_byte_to_char(0x0A), 'Ċ');
+        assert_eq!(gpt2_byte_to_char(0x09), 'ĉ');
+        assert_eq!(gpt2_byte_to_char(0x00), 'Ā');
+        assert_eq!(gpt2_byte_to_char(b'!'), '!');
+        assert_eq!(gpt2_byte_to_char(b'~'), '~');
+        assert_eq!(gpt2_byte_to_char(0xAD), 'Ń');
+
+        let mut seen = std::collections::HashSet::new();
+        for b in 0u8..=255 {
+            let ch = gpt2_byte_to_char(b);
+            assert!(
+                seen.insert(ch),
+                "duplicate unicode char {ch:?} for byte {b}"
+            );
+            assert_eq!(gpt2_char_to_byte(ch), Some(b));
+        }
+        assert_eq!(seen.len(), 256);
+
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        let encoded = gpt2_bytes_to_unicode(&all_bytes);
+        assert_eq!(gpt2_unicode_to_bytes(&encoded), all_bytes);
+    }
+
+    #[test]
+    fn gpt2_bpe_merges_lowest_rank_first_handles_stale_right_growth_and_streaming_utf8() {
+        // Rank 0 ("b c") beats Rank 1 ("a b"); no ("a bc") merge -> stale ("a","b") must NOT fire!
+        let tok = build_gpt2_tokenizer(
+            &[
+                "bc", "ab", "he", "hel", "hell", "hello", "Ġw", "Ġwo", "Ġwor", "Ġworl", "Ġworld",
+            ],
+            &[
+                "b c", "a b", "h e", "he l", "hel l", "hell o", "Ġ w", "Ġw o", "Ġwo r", "Ġwor l",
+                "Ġworl d",
+            ],
+            Some("qwen2"),
+        );
+
+        let abc = tok.encode("abc", false).unwrap();
+        let abc_pieces: Vec<&str> = abc.iter().map(|&id| tok.token_piece(id).unwrap()).collect();
+        assert_eq!(abc_pieces, vec!["a", "bc"]);
+        assert_eq!(tok.decode(&abc).unwrap(), "abc");
+
+        let hw = tok.encode("hello world\n", false).unwrap();
+        let hw_pieces: Vec<&str> = hw.iter().map(|&id| tok.token_piece(id).unwrap()).collect();
+        assert_eq!(hw_pieces, vec!["hello", "Ġworld", "Ċ"]);
+        assert_eq!(tok.decode(&hw).unwrap(), "hello world\n");
+
+        // All 256 byte values round-trip through full BPE encode_bytes -> decode_to_bytes.
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        let byte_ids = tok.encode_bytes(&all_bytes, false).unwrap();
+        assert_eq!(tok.decode_to_bytes(&byte_ids).unwrap(), all_bytes);
+
+        // Stream 4-byte emoji 🦀 (F0 9F A6 80) across 4 single-byte tokens.
+        let crab_ids = tok.encode("🦀", false).unwrap();
+        assert_eq!(crab_ids.len(), 4);
+        let mut decoder = tok.streaming_decoder();
+        assert_eq!(decoder.push(crab_ids[0]).unwrap(), "");
+        assert!(decoder.has_pending());
+        assert_eq!(decoder.push(crab_ids[1]).unwrap(), "");
+        assert_eq!(decoder.push(crab_ids[2]).unwrap(), "");
+        assert_eq!(decoder.push(crab_ids[3]).unwrap(), "🦀");
+        assert!(!decoder.has_pending());
+        assert_eq!(decoder.flush(), "");
+
+        // Truncated UTF-8 at EOS flushes to replacement char.
+        assert_eq!(decoder.push(crab_ids[0]).unwrap(), "");
+        assert_eq!(decoder.push(crab_ids[1]).unwrap(), "");
+        assert_eq!(decoder.flush(), "\u{FFFD}");
+        assert!(!decoder.has_pending());
+
+        // Pre-tokenizer is 100% lossless on mixed text, contractions, digits, newlines, emoji.
+        let sample = "Don't stop!  12345\r\n  hello\t\tworld 🚀 're 'M";
+        let chunks = pretokenize_gpt2(sample, Gpt2PreTokenizer::Qwen2);
+        assert_eq!(chunks.concat(), sample);
     }
 }
