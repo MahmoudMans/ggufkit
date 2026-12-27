@@ -136,7 +136,6 @@ pub enum GgufValue {
 
 impl GgufValue {
     /// Parses a value of `value_type` from `cursor` with recursion depth tracking.
-    #[allow(dead_code)]
     pub(crate) fn parse_cursor(
         cursor: &mut ByteCursor<'_>,
         value_type: GgufValueType,

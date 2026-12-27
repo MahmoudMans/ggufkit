@@ -17,7 +17,6 @@ pub(crate) struct ByteCursor<'a> {
     pos: usize,
 }
 
-#[allow(dead_code)]
 impl<'a> ByteCursor<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }

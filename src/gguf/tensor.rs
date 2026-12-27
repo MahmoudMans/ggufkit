@@ -222,7 +222,6 @@ pub struct TensorInfo {
 
 impl TensorInfo {
     /// Parses one `TensorInfo` entry from `cursor`.
-    #[allow(dead_code)]
     pub(crate) fn parse_cursor(cursor: &mut ByteCursor<'_>) -> Result<Self> {
         let name = cursor.read_gguf_string()?;
         let n_dims = cursor.read_u32()?;
