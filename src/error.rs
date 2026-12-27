@@ -114,6 +114,14 @@ pub enum GgufError {
     #[error("unsupported model architecture: '{0}'")]
     UnsupportedArchitecture(String),
 
+    /// Tensor shape did not match the shape expected by the model architecture.
+    #[error("tensor '{name}' shape mismatch: expected {expected}, got {actual}")]
+    ShapeMismatch {
+        name: String,
+        expected: String,
+        actual: String,
+    },
+
     /// Quantization format is recognized for inspection/fit but unsupported for inference kernels.
     #[error("unsupported quantization type for inference: {0}")]
     UnsupportedQuantType(String),
@@ -161,6 +169,16 @@ mod tests {
 
         let not_impl = GgufError::NotYetImplemented("fit");
         assert_eq!(not_impl.to_string(), "not yet implemented: fit");
+
+        let shape = GgufError::ShapeMismatch {
+            name: "blk.0.attn_q.weight".to_string(),
+            expected: "[64, 64]".to_string(),
+            actual: "[32, 64]".to_string(),
+        };
+        assert_eq!(
+            shape.to_string(),
+            "tensor 'blk.0.attn_q.weight' shape mismatch: expected [64, 64], got [32, 64]"
+        );
     }
 
     #[test]

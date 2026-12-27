@@ -2,5 +2,6 @@
 
 pub mod cli;
 pub mod error;
+pub mod gguf;
 
 pub use error::{GgufError, Result};
