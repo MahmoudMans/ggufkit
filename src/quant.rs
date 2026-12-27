@@ -6,6 +6,7 @@
 //! - [`GgmlType::F16`] — 1 element / 2 bytes (little-endian IEEE 754 `f16`)
 //! - [`GgmlType::Q8_0`] — 32 elements / 34 bytes (`[d: f16][qs: [i8; 32]]`)
 //! - [`GgmlType::Q4_0`] — 32 elements / 18 bytes (`[d: f16][qs: [u8; 16]]`, split-nibble layout)
+//! - [`GgmlType::Q4_K`] — 256 elements / 144 bytes (`[d: f16][dmin: f16][scales: [u8; 12]][qs: [u8; 128]]`)
 
 use half::f16;
 
@@ -22,13 +23,22 @@ pub const QK4_0: usize = 32;
 /// Encoded block byte size for `Q4_0` (`2`-byte `f16` scale + `16` packed nibble bytes).
 pub const Q4_0_BLOCK_BYTES: usize = 18;
 
+/// Super-block element count for K-quant formats (`Q4_K`, etc.).
+pub const QK_K: usize = 256;
+/// Packed 6-bit scale/min byte count in a `Q4_K` super-block.
+pub const K_SCALE_SIZE: usize = 12;
+/// Encoded super-block byte size for `Q4_K` (`2 + 2 + 12 + 128 = 144` bytes).
+pub const Q4_K_BLOCK_BYTES: usize = 144;
+
 /// Internal validated quantization format tag for panic-free dispatch inside [`QuantTensorRef`].
+#[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SupportedQuant {
     F32,
     F16,
     Q8_0,
     Q4_0,
+    Q4_K,
 }
 
 impl SupportedQuant {
@@ -38,6 +48,7 @@ impl SupportedQuant {
             GgmlType::F16 => Ok(Self::F16),
             GgmlType::Q8_0 => Ok(Self::Q8_0),
             GgmlType::Q4_0 => Ok(Self::Q4_0),
+            GgmlType::Q4_K => Ok(Self::Q4_K),
             other => Err(GgufError::UnsupportedQuantType(other.to_string())),
         }
     }
@@ -48,6 +59,7 @@ impl SupportedQuant {
             Self::F16 => GgmlType::F16,
             Self::Q8_0 => GgmlType::Q8_0,
             Self::Q4_0 => GgmlType::Q4_0,
+            Self::Q4_K => GgmlType::Q4_K,
         }
     }
 }
@@ -56,7 +68,7 @@ impl SupportedQuant {
 pub const fn is_supported_quant(ggml_type: GgmlType) -> bool {
     matches!(
         ggml_type,
-        GgmlType::F32 | GgmlType::F16 | GgmlType::Q8_0 | GgmlType::Q4_0
+        GgmlType::F32 | GgmlType::F16 | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_K
     )
 }
 
@@ -246,6 +258,7 @@ impl<'a> QuantTensorRef<'a> {
             SupportedQuant::F16 => dequantize_row_f16(src, dst),
             SupportedQuant::Q8_0 => dequantize_row_q8_0(src, dst),
             SupportedQuant::Q4_0 => dequantize_row_q4_0(src, dst),
+            SupportedQuant::Q4_K => dequantize_row_q4_k(src, dst),
         }
         Ok(())
     }
@@ -276,6 +289,7 @@ impl<'a> QuantTensorRef<'a> {
             SupportedQuant::F16 => vec_dot_f16(weights_row, x),
             SupportedQuant::Q8_0 => vec_dot_q8_0(weights_row, x),
             SupportedQuant::Q4_0 => vec_dot_q4_0(weights_row, x),
+            SupportedQuant::Q4_K => vec_dot_q4_k(weights_row, x),
         }
     }
 }
@@ -296,6 +310,7 @@ pub fn dequantize_row(ggml_type: GgmlType, src: &[u8], dst: &mut [f32]) -> Resul
         SupportedQuant::F16 => dequantize_row_f16(src, dst),
         SupportedQuant::Q8_0 => dequantize_row_q8_0(src, dst),
         SupportedQuant::Q4_0 => dequantize_row_q4_0(src, dst),
+        SupportedQuant::Q4_K => dequantize_row_q4_k(src, dst),
     }
     Ok(())
 }
@@ -316,6 +331,7 @@ pub fn vec_dot(ggml_type: GgmlType, weights_row: &[u8], x: &[f32]) -> Result<f32
         SupportedQuant::F16 => vec_dot_f16(weights_row, x),
         SupportedQuant::Q8_0 => vec_dot_q8_0(weights_row, x),
         SupportedQuant::Q4_0 => vec_dot_q4_0(weights_row, x),
+        SupportedQuant::Q4_K => vec_dot_q4_k(weights_row, x),
     })
 }
 
@@ -529,6 +545,196 @@ pub fn vec_dot_q4_0(weights_row: &[u8], x: &[f32]) -> f32 {
     sum as f32
 }
 
+/// Unpacks the 6-bit sub-block scale `sc` and 6-bit minimum `m` for sub-block `j` (`0..8`)
+/// from a GGML `Q4_K` 12-byte `scales` array, matching llama.cpp `get_scale_min_k4`.
+///
+/// - For `j < 4`: `sc = scales[j] & 63`, `m = scales[j + 4] & 63`.
+/// - For `j >= 4`:
+///   `sc = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4)`,
+///   `m  = (scales[j + 4] >> 4)   | ((scales[j] >> 6) << 4)`.
+#[inline]
+pub fn get_scale_min_k4(j: usize, scales: &[u8; K_SCALE_SIZE]) -> (u8, u8) {
+    assert!(
+        j < 8,
+        "Q4_K sub-block index {j} out of bounds (expected 0..8)"
+    );
+    if j < 4 {
+        let sc = scales[j] & 63;
+        let m = scales[j + 4] & 63;
+        (sc, m)
+    } else {
+        let sc = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4);
+        let m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+        (sc, m)
+    }
+}
+
+/// Packs eight 6-bit sub-block scales (`sc[0..8]`, each `0..=63`) and eight 6-bit
+/// minimums (`m[0..8]`, each `0..=63`) into the 12-byte GGML `Q4_K` `scales` array.
+pub fn pack_scale_min_k4(sc: &[u8; 8], m: &[u8; 8]) -> [u8; K_SCALE_SIZE] {
+    let mut scales = [0u8; K_SCALE_SIZE];
+    for j in 0..4 {
+        assert!(
+            sc[j] < 64,
+            "Q4_K scale sc[{j}]={} exceeds 6-bit max 63",
+            sc[j]
+        );
+        assert!(m[j] < 64, "Q4_K min m[{j}]={} exceeds 6-bit max 63", m[j]);
+        scales[j] = sc[j] & 63;
+        scales[j + 4] = m[j] & 63;
+    }
+    for j in 4..8 {
+        assert!(
+            sc[j] < 64,
+            "Q4_K scale sc[{j}]={} exceeds 6-bit max 63",
+            sc[j]
+        );
+        assert!(m[j] < 64, "Q4_K min m[{j}]={} exceeds 6-bit max 63", m[j]);
+        scales[j + 4] = (sc[j] & 0x0F) | ((m[j] & 0x0F) << 4);
+        scales[j - 4] |= (sc[j] >> 4) << 6;
+        scales[j] |= (m[j] >> 4) << 6;
+    }
+    scales
+}
+
+/// Encodes one exact 144-byte GGML `Q4_K` super-block from explicit super-block scales,
+/// eight 6-bit sub-block scale/min pairs, and 256 4-bit quantized weights (`0..=15`).
+pub fn encode_q4_k_block(
+    d: f16,
+    dmin: f16,
+    sc: &[u8; 8],
+    m: &[u8; 8],
+    quants: &[u8; QK_K],
+) -> [u8; Q4_K_BLOCK_BYTES] {
+    let mut block = [0u8; Q4_K_BLOCK_BYTES];
+    block[0..2].copy_from_slice(&d.to_le_bytes());
+    block[2..4].copy_from_slice(&dmin.to_le_bytes());
+    block[4..16].copy_from_slice(&pack_scale_min_k4(sc, m));
+
+    let qs = &mut block[16..144];
+    for chunk in 0..4 {
+        let base = chunk * 64;
+        for l in 0..32 {
+            let q0 = quants[base + l];
+            let q1 = quants[base + 32 + l];
+            assert!(q0 < 16, "Q4_K quant q0={q0} exceeds 4-bit max 15");
+            assert!(q1 < 16, "Q4_K quant q1={q1} exceeds 4-bit max 15");
+            qs[chunk * 32 + l] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+        }
+    }
+    block
+}
+
+/// Dequantizes a row of GGML `Q4_K` super-blocks (`256` elements / `144` bytes) into `dst`,
+/// matching llama.cpp `dequantize_row_q4_K`.
+///
+/// Each super-block comprises 4 chunks of 64 values (`32` bytes of `qs` per chunk):
+/// - First 32 elements use low nibbles (`q[l] & 0x0F`) with sub-block `2 * chunk`.
+/// - Next 32 elements use high nibbles (`q[l] >> 4`) with sub-block `2 * chunk + 1`.
+/// - Dequantization formula: `d * sc * q - dmin * m`.
+pub fn dequantize_row_q4_k(src: &[u8], dst: &mut [f32]) {
+    assert!(
+        dst.len().is_multiple_of(QK_K),
+        "Q4_K dst length ({}) must be a multiple of {QK_K}",
+        dst.len()
+    );
+    let expected = (dst.len() / QK_K) * Q4_K_BLOCK_BYTES;
+    assert_eq!(
+        src.len(),
+        expected,
+        "Q4_K src byte length ({}) must equal {expected}",
+        src.len()
+    );
+
+    let (src_blocks, src_rem) = src.as_chunks::<Q4_K_BLOCK_BYTES>();
+    let (dst_blocks, dst_rem) = dst.as_chunks_mut::<QK_K>();
+    debug_assert!(src_rem.is_empty() && dst_rem.is_empty());
+
+    for (block, out_block) in src_blocks.iter().zip(dst_blocks.iter_mut()) {
+        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        let dmin = f16::from_le_bytes([block[2], block[3]]).to_f32();
+        let scales: &[u8; K_SCALE_SIZE] = block[4..16].try_into().expect("fixed 12-byte slice");
+        let qs = &block[16..144];
+
+        for chunk in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(2 * chunk, scales);
+            let (sc2, m2) = get_scale_min_k4(2 * chunk + 1, scales);
+            let d1 = d * f32::from(sc1);
+            let min1 = dmin * f32::from(m1);
+            let d2 = d * f32::from(sc2);
+            let min2 = dmin * f32::from(m2);
+
+            let q = &qs[chunk * 32..(chunk + 1) * 32];
+            let out_lo = &mut out_block[chunk * 64..chunk * 64 + 32];
+            for l in 0..32 {
+                out_lo[l] = d1 * f32::from(q[l] & 0x0F) - min1;
+            }
+            let out_hi = &mut out_block[chunk * 64 + 32..chunk * 64 + 64];
+            for l in 0..32 {
+                out_hi[l] = d2 * f32::from(q[l] >> 4) - min2;
+            }
+        }
+    }
+}
+
+/// Computes the fused dot product between a GGML `Q4_K` weight row and `x`.
+pub fn vec_dot_q4_k(weights_row: &[u8], x: &[f32]) -> f32 {
+    assert!(
+        x.len().is_multiple_of(QK_K),
+        "Q4_K input length ({}) must be a multiple of {QK_K}",
+        x.len()
+    );
+    let expected = (x.len() / QK_K) * Q4_K_BLOCK_BYTES;
+    assert_eq!(
+        weights_row.len(),
+        expected,
+        "Q4_K weights_row byte length ({}) must equal {expected}",
+        weights_row.len()
+    );
+
+    let (w_blocks, w_rem) = weights_row.as_chunks::<Q4_K_BLOCK_BYTES>();
+    let (x_blocks, x_rem) = x.as_chunks::<QK_K>();
+    debug_assert!(w_rem.is_empty() && x_rem.is_empty());
+
+    let mut sum = 0.0_f64;
+    for (block, x_block) in w_blocks.iter().zip(x_blocks.iter()) {
+        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        let dmin = f16::from_le_bytes([block[2], block[3]]).to_f32();
+        let scales: &[u8; K_SCALE_SIZE] = block[4..16].try_into().expect("fixed 12-byte slice");
+        let qs = &block[16..144];
+
+        for chunk in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(2 * chunk, scales);
+            let (sc2, m2) = get_scale_min_k4(2 * chunk + 1, scales);
+            let d1 = d * f32::from(sc1);
+            let min1 = dmin * f32::from(m1);
+            let d2 = d * f32::from(sc2);
+            let min2 = dmin * f32::from(m2);
+
+            let q = &qs[chunk * 32..(chunk + 1) * 32];
+            let x_lo = &x_block[chunk * 64..chunk * 64 + 32];
+            let x_hi = &x_block[chunk * 64 + 32..chunk * 64 + 64];
+
+            let mut sum_q1 = 0.0_f32;
+            let mut sum_x1 = 0.0_f32;
+            let mut sum_q2 = 0.0_f32;
+            let mut sum_x2 = 0.0_f32;
+            for l in 0..32 {
+                let byte = q[l];
+                let xl = x_lo[l];
+                let xh = x_hi[l];
+                sum_q1 += f32::from(byte & 0x0F) * xl;
+                sum_x1 += xl;
+                sum_q2 += f32::from(byte >> 4) * xh;
+                sum_x2 += xh;
+            }
+            sum += f64::from(d1) * f64::from(sum_q1) - f64::from(min1) * f64::from(sum_x1);
+            sum += f64::from(d2) * f64::from(sum_q2) - f64::from(min2) * f64::from(sum_x2);
+        }
+    }
+    sum as f32
+}
+
 /// Encodes `src` as little-endian `F32` bytes.
 pub fn quantize_row_f32(src: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len() * 4);
@@ -607,6 +813,91 @@ pub fn quantize_row_q4_0(src: &[f32]) -> Result<Vec<u8>> {
             let q1 = (block[i + 16] * inv_d + 8.5).floor().clamp(0.0, 15.0) as u8;
             out.push((q0 & 0x0F) | ((q1 & 0x0F) << 4));
         }
+    }
+    Ok(out)
+}
+
+/// Quantizes `src` into GGML `Q4_K` super-blocks (`256` elements / `144` bytes per super-block).
+pub fn quantize_row_q4_k(src: &[f32]) -> Result<Vec<u8>> {
+    if !src.len().is_multiple_of(QK_K) {
+        return Err(GgufError::TensorBlockAlignment {
+            name: "<row>".to_string(),
+            elements: src.len() as u64,
+            block_elems: QK_K,
+            ggml_type: GgmlType::Q4_K.to_string(),
+        });
+    }
+    let (super_blocks, rem) = src.as_chunks::<QK_K>();
+    debug_assert!(rem.is_empty());
+    let mut out = Vec::with_capacity(super_blocks.len() * Q4_K_BLOCK_BYTES);
+
+    for super_block in super_blocks {
+        let mut sub_scales = [0.0_f32; 8];
+        let mut sub_mins = [0.0_f32; 8];
+        let mut max_scale = 0.0_f32;
+        let mut max_min = 0.0_f32;
+
+        let (sub_blocks, sub_rem) = super_block.as_chunks::<32>();
+        debug_assert!(sub_rem.is_empty());
+        for (j, sub) in sub_blocks.iter().enumerate() {
+            let mut min_v = 0.0_f32;
+            let mut max_v = sub[0];
+            for &v in sub {
+                if v < min_v {
+                    min_v = v;
+                }
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+            let m = -min_v;
+            let sc = ((max_v - min_v) / 15.0).max(0.0);
+            sub_scales[j] = sc;
+            sub_mins[j] = m;
+            if sc > max_scale {
+                max_scale = sc;
+            }
+            if m > max_min {
+                max_min = m;
+            }
+        }
+
+        let d_f16 = f16::from_f32(max_scale / 63.0);
+        let dmin_f16 = f16::from_f32(max_min / 63.0);
+        let d = d_f16.to_f32();
+        let dmin = dmin_f16.to_f32();
+
+        let mut sc_q = [0u8; 8];
+        let mut mn_q = [0u8; 8];
+        for j in 0..8 {
+            sc_q[j] = if d == 0.0 {
+                0
+            } else {
+                (sub_scales[j] / d).round().clamp(0.0, 63.0) as u8
+            };
+            mn_q[j] = if dmin == 0.0 {
+                0
+            } else {
+                (sub_mins[j] / dmin).round().clamp(0.0, 63.0) as u8
+            };
+        }
+
+        let mut quants = [0u8; QK_K];
+        for j in 0..8 {
+            let s = d * f32::from(sc_q[j]);
+            let m = dmin * f32::from(mn_q[j]);
+            for l in 0..32 {
+                let v = super_block[j * 32 + l];
+                quants[j * 32 + l] = if s == 0.0 {
+                    0
+                } else {
+                    ((v + m) / s).round().clamp(0.0, 15.0) as u8
+                };
+            }
+        }
+
+        let block = encode_q4_k_block(d_f16, dmin_f16, &sc_q, &mn_q, &quants);
+        out.extend_from_slice(&block);
     }
     Ok(out)
 }
@@ -783,5 +1074,82 @@ mod tests {
         assert_eq!(view.vec_dot_row(1, &[1.0, 1.0, 1.0, 1.0]).unwrap(), 26.0);
         assert!(view.row_data(2).is_err());
         assert!(view.vec_dot_row(0, &[1.0, 2.0]).is_err());
+    }
+
+    #[test]
+    fn q4_k_pack_and_unpack_scales_round_trip_all_8_sub_blocks() {
+        // Values chosen to exercise all 6 bits (both lower 4 bits and upper 2 bits) in j=0..4 and j=4..8.
+        let sc = [5, 19, 42, 63, 0, 17, 38, 61];
+        let m = [1, 27, 50, 62, 15, 31, 48, 63];
+        let packed = pack_scale_min_k4(&sc, &m);
+        for j in 0..8 {
+            let (got_sc, got_m) = get_scale_min_k4(j, &packed);
+            assert_eq!(got_sc, sc[j], "scale mismatch at sub-block {j}");
+            assert_eq!(got_m, m[j], "min mismatch at sub-block {j}");
+        }
+    }
+
+    #[test]
+    fn q4_k_dequant_and_fused_dot_match_exact_formula_and_quantize_round_trip() {
+        let d = f16::from_f32(0.125);
+        let dmin = f16::from_f32(0.0625);
+        let sc = [3, 12, 29, 55, 7, 22, 47, 63];
+        let m = [2, 9, 33, 41, 14, 25, 52, 60];
+        let mut quants = [0u8; QK_K];
+        for (idx, q) in quants.iter_mut().enumerate() {
+            *q = ((idx * 5 + 3) % 16) as u8;
+        }
+
+        let block = encode_q4_k_block(d, dmin, &sc, &m, &quants);
+        let mut out = [0.0_f32; QK_K];
+        dequantize_row(GgmlType::Q4_K, &block, &mut out).unwrap();
+
+        let d_f32 = d.to_f32();
+        let dmin_f32 = dmin.to_f32();
+        for j in 0..8 {
+            let expected_d = d_f32 * f32::from(sc[j]);
+            let expected_m = dmin_f32 * f32::from(m[j]);
+            for l in 0..32 {
+                let idx = j * 32 + l;
+                let expected = expected_d * f32::from(quants[idx]) - expected_m;
+                assert_eq!(out[idx], expected, "mismatch at Q4_K elem {idx}");
+            }
+        }
+
+        let mut x = [0.0_f32; QK_K];
+        for (i, v) in x.iter_mut().enumerate() {
+            *v = ((i as f32) - 127.5) * 0.01;
+        }
+        let fused = vec_dot(GgmlType::Q4_K, &block, &x).unwrap();
+        let ref_dot: f64 = out
+            .iter()
+            .zip(x.iter())
+            .map(|(&w, &v)| f64::from(w) * f64::from(v))
+            .sum();
+        assert!((f64::from(fused) - ref_dot).abs() < 1e-4);
+
+        // Multi-superblock quantize -> dequantize -> QuantTensorRef round-trip.
+        let src: Vec<f32> = (0..512)
+            .map(|i| ((i as f32 * 0.13).sin()) * 1.5 - 0.25)
+            .collect();
+        let encoded = quantize_row_q4_k(&src).unwrap();
+        assert_eq!(encoded.len(), 2 * Q4_K_BLOCK_BYTES);
+        let tensor = QuantTensorRef::new(&encoded, GgmlType::Q4_K, 512, 1).unwrap();
+        let mut rec = vec![0.0_f32; 512];
+        tensor.dequantize_row(0, &mut rec).unwrap();
+        let x512: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.07).cos()).collect();
+        let fused512 = tensor.vec_dot_row(0, &x512).unwrap();
+        let ref512: f64 = rec
+            .iter()
+            .zip(x512.iter())
+            .map(|(&w, &v)| f64::from(w) * f64::from(v))
+            .sum();
+        assert!((f64::from(fused512) - ref512).abs() < 1e-4);
+
+        // Non-multiple of 256 rejected cleanly.
+        assert!(matches!(
+            quantize_row_q4_k(&[0.0; 128]),
+            Err(GgufError::TensorBlockAlignment { .. })
+        ));
     }
 }
