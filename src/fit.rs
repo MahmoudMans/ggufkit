@@ -281,11 +281,11 @@ pub fn scratch_bytes(
 }
 
 /// Computes `floor(target_ram_bytes * headroom_pct / 100.0)` using exact `u128`
-/// rational arithmetic for exact integer and hundredth percentages so binary `f64`
-/// rounding of `headroom_pct / 100.0` (e.g. `100 GiB * (29.0 / 100.0) = 29 GiB - 1 B`)
-/// never drops a byte below the exact ceiling.
+/// rational arithmetic so binary `f64` rounding of `headroom_pct / 100.0`
+/// (e.g. `100 GiB * (29.0 / 100.0) = 29 GiB - 1 B`, `1000 * 75.1%`, or `0.55%`)
+/// and `u64 -> f64` truncation above `2^53` never lose or gain a byte.
 pub fn compute_safe_budget(target_ram_bytes: u64, headroom_pct: f64) -> u64 {
-    if !headroom_pct.is_finite() || headroom_pct <= 0.0 {
+    if !headroom_pct.is_finite() || headroom_pct <= 0.0 || target_ram_bytes == 0 {
         return 0;
     }
     if headroom_pct >= 100.0 {
@@ -294,18 +294,33 @@ pub fn compute_safe_budget(target_ram_bytes: u64, headroom_pct: f64) -> u64 {
     if headroom_pct.fract() == 0.0 {
         return ((u128::from(target_ram_bytes) * (headroom_pct as u128)) / 100) as u64;
     }
-    let hundredths = headroom_pct * 100.0;
-    if hundredths.fract() == 0.0 {
+    // Match every two-decimal percentage `0.01..=99.99` via exact IEEE 754 round-trip
+    // (direct `fract() == 0.0` on `pct * 100.0` misses 1,146 of 9,999 values such as `75.1` and `0.55`).
+    let hundredths = (headroom_pct * 100.0).round();
+    if hundredths > 0.0 && hundredths < 10_000.0 && (hundredths / 100.0) == headroom_pct {
         return ((u128::from(target_ram_bytes) * (hundredths as u128)) / 10_000) as u64;
     }
-    let raw = ((target_ram_bytes as f64) * headroom_pct / 100.0).floor();
-    if !raw.is_finite() || raw <= 0.0 {
-        0
-    } else if raw >= 18_446_744_073_709_551_616.0_f64 {
-        target_ram_bytes
-    } else {
-        (raw as u64).min(target_ram_bytes)
+    // Exact dyadic rational fallback for arbitrary finite IEEE 754 `f64` percentages in `(0, 100)`:
+    // decode `headroom_pct = mantissa * 2^(-shift)` (53-bit significand) and compute
+    // `floor((target_ram_bytes * mantissa) / (100 * 2^shift)) == ((ram * mantissa) / 100) >> shift`
+    // in `u128` without ever casting `target_ram_bytes` to `f64`.
+    let bits = headroom_pct.to_bits();
+    let exp_bits = ((bits >> 52) & 0x7FF) as u32;
+    if exp_bits == 0 {
+        // Subnormal `f64` (< 2^-1022): `u64::MAX * headroom_pct / 100 < 1`.
+        return 0;
     }
+    let frac_bits = bits & ((1_u64 << 52) - 1);
+    let mantissa = (1_u64 << 52) | frac_bits;
+    // Since `0 < headroom_pct < 100 < 2^7`, `exp_bits <= 1023 + 6 = 1029`, so `shift >= 46`.
+    let Some(shift) = 1075_u32.checked_sub(exp_bits) else {
+        return target_ram_bytes;
+    };
+    if shift >= 128 {
+        return 0;
+    }
+    let prod = u128::from(target_ram_bytes) * u128::from(mantissa);
+    (((prod / 100) >> shift) as u64).min(target_ram_bytes)
 }
 
 /// Classifies total required memory against `safe_budget_bytes`.
@@ -904,8 +919,23 @@ mod tests {
         assert_eq!(compute_safe_budget(200, 29.0), 58);
         assert_eq!(compute_safe_budget(200, 85.0), 170);
         assert_eq!(compute_safe_budget(1000, 75.5), 755);
+        // Hundredths where `(pct * 100.0).fract() != 0.0` in binary f64 must still be exact.
+        assert_eq!(compute_safe_budget(1000, 75.1), 751);
+        assert_eq!(compute_safe_budget(1000, 85.1), 851);
+        assert_eq!(compute_safe_budget(10_000, 0.29), 29);
+        assert_eq!(compute_safe_budget(10_000, 0.57), 57);
+        assert_eq!(
+            compute_safe_budget((1_u64 << 60) + 1000, 0.55),
+            (((u128::from((1_u64 << 60) + 1000)) * 55) / 10_000) as u64
+        );
+        // Non-hundredth exact binary float (75.125% = 601/800) above 2^53 must stay exact.
+        assert_eq!(
+            compute_safe_budget((1_u64 << 60) + 1000, 75.125),
+            (((u128::from((1_u64 << 60) + 1000)) * 601) / 800) as u64
+        );
         assert_eq!(compute_safe_budget(u64::MAX, 100.0), u64::MAX);
         assert_eq!(compute_safe_budget(u64::MAX, 50.0), u64::MAX / 2);
+        assert_eq!(compute_safe_budget(u64::MAX, f64::from_bits(1)), 0);
         assert!(compute_safe_budget(u64::MAX, 99.9999) > u64::MAX / 2);
     }
 
