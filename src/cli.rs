@@ -13,7 +13,7 @@ use crate::model::{KvCache, LlamaModel, ScratchBuffers};
 use crate::ops;
 use crate::quant::QuantTensorRef;
 use crate::sampler::{argmax_greedy, Sampler, SamplerConfig};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{StreamingDecoder, TokenType, Tokenizer};
 
 /// GGUF memory calculator, inspector, verifier, and pure-Rust inference engine.
 #[derive(Debug, Parser)]
@@ -581,7 +581,14 @@ pub fn execute_run(
     };
 
     if !stopped_in_prefill && options.max_tokens > 0 && pos < effective_ctx {
-        let mut decoder = tokenizer.streaming_decoder();
+        let strip_leading_space = prompt_tokens.iter().all(|&tok| {
+            matches!(
+                tokenizer.token_type(tok),
+                Some(TokenType::Control | TokenType::Unused)
+            ) || tokenizer.token_piece(tok).is_some_and(str::is_empty)
+        });
+        let mut decoder =
+            StreamingDecoder::with_strip_leading_space(&tokenizer, strip_leading_space);
         let mut piece_buf = String::with_capacity(64);
         loop {
             if interrupted.load(Ordering::Relaxed) {
@@ -953,5 +960,216 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn execute_run_strips_spm_leading_space_only_for_control_only_prompt() {
+        use crate::gguf::{GgmlType, GgufValue, GgufValueType, DEFAULT_ALIGNMENT, GGUF_MAGIC};
+
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        fn push_val(buf: &mut Vec<u8>, val: &GgufValue) {
+            match val {
+                GgufValue::Uint32(v) => buf.extend_from_slice(&v.to_le_bytes()),
+                GgufValue::Int32(v) => buf.extend_from_slice(&v.to_le_bytes()),
+                GgufValue::Float32(v) => buf.extend_from_slice(&v.to_le_bytes()),
+                GgufValue::Bool(v) => buf.push(u8::from(*v)),
+                GgufValue::String(s) => push_str(buf, s),
+                GgufValue::Array(items) => {
+                    let et = items
+                        .first()
+                        .map(GgufValue::value_type)
+                        .unwrap_or(GgufValueType::Uint32);
+                    buf.extend_from_slice(&(et as u32).to_le_bytes());
+                    buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                    for item in items {
+                        push_val(buf, item);
+                    }
+                }
+                _ => panic!("unsupported test value"),
+            }
+        }
+        fn f32_bytes(xs: &[f32]) -> Vec<u8> {
+            let mut b = Vec::with_capacity(xs.len() * 4);
+            for &x in xs {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+            b
+        }
+
+        // Vocab: 0=<unk>, 1=<s>, 2=</s>, 3=▁hello, 4=▁world
+        let tokens = vec![
+            GgufValue::String("<unk>".into()),
+            GgufValue::String("<s>".into()),
+            GgufValue::String("</s>".into()),
+            GgufValue::String("\u{2581}hello".into()),
+            GgufValue::String("\u{2581}world".into()),
+        ];
+        let scores = vec![
+            GgufValue::Float32(0.0),
+            GgufValue::Float32(0.0),
+            GgufValue::Float32(0.0),
+            GgufValue::Float32(-1.0),
+            GgufValue::Float32(-1.0),
+        ];
+        let types = vec![
+            GgufValue::Int32(2),
+            GgufValue::Int32(3),
+            GgufValue::Int32(3),
+            GgufValue::Int32(1),
+            GgufValue::Int32(1),
+        ];
+
+        let kvs: Vec<(&str, GgufValue)> = vec![
+            ("general.architecture", GgufValue::String("llama".into())),
+            ("llama.block_count", GgufValue::Uint32(1)),
+            ("llama.embedding_length", GgufValue::Uint32(4)),
+            ("llama.feed_forward_length", GgufValue::Uint32(4)),
+            ("llama.attention.head_count", GgufValue::Uint32(1)),
+            ("llama.attention.head_count_kv", GgufValue::Uint32(1)),
+            (
+                "llama.attention.layer_norm_rms_epsilon",
+                GgufValue::Float32(1e-5),
+            ),
+            ("llama.rope.freq_base", GgufValue::Float32(10_000.0)),
+            ("llama.context_length", GgufValue::Uint32(16)),
+            ("tokenizer.ggml.model", GgufValue::String("llama".into())),
+            ("tokenizer.ggml.tokens", GgufValue::Array(tokens)),
+            ("tokenizer.ggml.scores", GgufValue::Array(scores)),
+            ("tokenizer.ggml.token_type", GgufValue::Array(types)),
+            ("tokenizer.ggml.unknown_token_id", GgufValue::Uint32(0)),
+            ("tokenizer.ggml.bos_token_id", GgufValue::Uint32(1)),
+            ("tokenizer.ggml.eos_token_id", GgufValue::Uint32(2)),
+            ("tokenizer.ggml.add_bos_token", GgufValue::Bool(true)),
+            ("tokenizer.ggml.add_space_prefix", GgufValue::Bool(true)),
+        ];
+
+        let n_embd = 4u64;
+        let vocab = 5u64;
+        // Ensure token_embd rows all have +1.0 at index 0, zero layer weights, and output.weight
+        // row 4 (`▁world`) has +10.0 at index 0 so greedy always picks `▁world` (id 4).
+        let mut embd = vec![0.0f32; (n_embd * vocab) as usize];
+        for r in 0..vocab as usize {
+            embd[r * n_embd as usize] = 1.0;
+        }
+        let mut out_w = vec![0.0f32; (n_embd * vocab) as usize];
+        out_w[4 * n_embd as usize] = 10.0;
+        let ones4 = vec![1.0f32; 4];
+        let zeros16 = vec![0.0f32; 16];
+
+        let tensors: Vec<(&str, Vec<u64>, Vec<u8>)> = vec![
+            ("token_embd.weight", vec![n_embd, vocab], f32_bytes(&embd)),
+            ("output_norm.weight", vec![n_embd], f32_bytes(&ones4)),
+            ("output.weight", vec![n_embd, vocab], f32_bytes(&out_w)),
+            ("blk.0.attn_norm.weight", vec![n_embd], f32_bytes(&ones4)),
+            (
+                "blk.0.attn_q.weight",
+                vec![n_embd, n_embd],
+                f32_bytes(&zeros16),
+            ),
+            (
+                "blk.0.attn_k.weight",
+                vec![n_embd, n_embd],
+                f32_bytes(&zeros16),
+            ),
+            (
+                "blk.0.attn_v.weight",
+                vec![n_embd, n_embd],
+                f32_bytes(&zeros16),
+            ),
+            (
+                "blk.0.attn_output.weight",
+                vec![n_embd, n_embd],
+                f32_bytes(&zeros16),
+            ),
+            ("blk.0.ffn_norm.weight", vec![n_embd], f32_bytes(&ones4)),
+            (
+                "blk.0.ffn_gate.weight",
+                vec![n_embd, n_embd],
+                f32_bytes(&zeros16),
+            ),
+            (
+                "blk.0.ffn_up.weight",
+                vec![n_embd, n_embd],
+                f32_bytes(&zeros16),
+            ),
+            (
+                "blk.0.ffn_down.weight",
+                vec![n_embd, n_embd],
+                f32_bytes(&zeros16),
+            ),
+        ];
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        for (k, v) in &kvs {
+            push_str(&mut buf, k);
+            buf.extend_from_slice(&(v.value_type() as u32).to_le_bytes());
+            push_val(&mut buf, v);
+        }
+        let mut rel_offset = 0u64;
+        for (name, dims, data) in &tensors {
+            push_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&(GgmlType::F32 as u32).to_le_bytes());
+            buf.extend_from_slice(&rel_offset.to_le_bytes());
+            let aligned_len = (data.len() + DEFAULT_ALIGNMENT - 1) & !(DEFAULT_ALIGNMENT - 1);
+            rel_offset += aligned_len as u64;
+        }
+        let data_start = (buf.len() + DEFAULT_ALIGNMENT - 1) & !(DEFAULT_ALIGNMENT - 1);
+        buf.resize(data_start, 0);
+        for (_, _, data) in &tensors {
+            buf.extend_from_slice(data);
+            let aligned = (buf.len() + DEFAULT_ALIGNMENT - 1) & !(DEFAULT_ALIGNMENT - 1);
+            buf.resize(aligned, 0);
+        }
+        let gguf = GgufFile::from_bytes(buf).unwrap();
+        let interrupted = AtomicBool::new(false);
+
+        // 1. Empty prompt (control-only prefill `[<s>]`): first generated `"▁world"` strips dummy space.
+        let mut out_empty = Vec::new();
+        let mut err_empty = Vec::new();
+        execute_run(
+            &gguf,
+            &RunOptions {
+                prompt: String::new(),
+                max_tokens: 1,
+                ctx_size: 16,
+                temp: 0.0,
+                ..RunOptions::default()
+            },
+            &interrupted,
+            &mut out_empty,
+            &mut err_empty,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out_empty).unwrap(), "world");
+
+        // 2. Non-empty prompt `"hello"` (prefill `[<s>, ▁hello]`): generated `"▁world"` preserves `" world"`.
+        let mut out_non_empty = Vec::new();
+        let mut err_non_empty = Vec::new();
+        execute_run(
+            &gguf,
+            &RunOptions {
+                prompt: "hello".to_string(),
+                max_tokens: 1,
+                ctx_size: 16,
+                temp: 0.0,
+                ..RunOptions::default()
+            },
+            &interrupted,
+            &mut out_non_empty,
+            &mut err_non_empty,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out_non_empty).unwrap(), " world");
     }
 }

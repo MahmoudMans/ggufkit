@@ -150,7 +150,7 @@ impl Gpt2PreTokenizer {
             Some("qwen2") => Self::Qwen2,
             Some("smollm" | "smollm2") => Self::SmolLm,
             Some("llama-bpe" | "llama3" | "llama-v3") => Self::Llama3,
-            Some("gpt-2" | "default") => Self::Gpt2,
+            Some("gpt-2" | "gpt2" | "default") => Self::Gpt2,
             _ => Self::None,
         }
     }
@@ -221,6 +221,7 @@ pub struct Tokenizer {
     eos_token_id: Option<usize>,
     unk_token_id: Option<usize>,
     add_bos_token: bool,
+    add_eos_token: bool,
     add_space_prefix: bool,
 }
 
@@ -269,6 +270,8 @@ impl Tokenizer {
             Some(flag) => flag,
             None => matches!(model, TokenizerModel::SentencePiece) && bos_token_id.is_some(),
         };
+        let add_eos_token =
+            read_optional_bool(gguf, "tokenizer.ggml.add_eos_token")?.unwrap_or(false);
         let add_space_prefix = match read_optional_bool(gguf, "tokenizer.ggml.add_space_prefix")? {
             Some(flag) => flag,
             None => matches!(model, TokenizerModel::SentencePiece),
@@ -435,6 +438,7 @@ impl Tokenizer {
             eos_token_id,
             unk_token_id,
             add_bos_token,
+            add_eos_token,
             add_space_prefix,
         })
     }
@@ -474,6 +478,11 @@ impl Tokenizer {
         self.add_bos_token
     }
 
+    /// Returns whether this model's metadata requests appending EOS by default.
+    pub const fn add_eos_token(&self) -> bool {
+        self.add_eos_token
+    }
+
     /// Returns whether SentencePiece prepends a dummy space (`▁`) before encoding.
     pub const fn add_space_prefix(&self) -> bool {
         self.add_space_prefix
@@ -496,19 +505,33 @@ impl Tokenizer {
 
     /// Encodes `text` into token IDs, optionally prepending `bos_token_id` when `add_bos` is true.
     pub fn encode(&self, text: &str, add_bos: bool) -> Result<Vec<usize>> {
+        self.encode_with_options(text, add_bos, false)
+    }
+
+    /// Encodes `text` into token IDs, optionally prepending `bos_token_id` when `add_bos`
+    /// is true and appending `eos_token_id` when `add_eos` is true.
+    pub fn encode_with_options(
+        &self,
+        text: &str,
+        add_bos: bool,
+        add_eos: bool,
+    ) -> Result<Vec<usize>> {
         let mut out = Vec::new();
         if add_bos {
             if let Some(bos) = self.bos_token_id {
                 out.push(bos);
             }
         }
-        if text.is_empty() {
-            return Ok(out);
+        if !text.is_empty() {
+            match self.model {
+                TokenizerModel::SentencePiece => self.encode_sentencepiece(text, &mut out)?,
+                TokenizerModel::Gpt2 => self.encode_gpt2_text(text, &mut out)?,
+            }
         }
-
-        match self.model {
-            TokenizerModel::SentencePiece => self.encode_sentencepiece(text, &mut out)?,
-            TokenizerModel::Gpt2 => self.encode_gpt2_text(text, &mut out)?,
+        if add_eos {
+            if let Some(eos) = self.eos_token_id {
+                out.push(eos);
+            }
         }
         Ok(out)
     }
@@ -922,15 +945,36 @@ impl Tokenizer {
 pub struct StreamingDecoder<'a> {
     tokenizer: &'a Tokenizer,
     pending: Vec<u8>,
+    strip_leading_space: bool,
+    seen_non_control: bool,
 }
 
 impl<'a> StreamingDecoder<'a> {
     /// Creates a new streaming UTF-8 decoder backed by `tokenizer`.
+    ///
+    /// Preserves leading SentencePiece `▁` spaces by default so mid-stream generation after a
+    /// non-empty prompt keeps word-boundary spacing intact. Use
+    /// [`Self::with_strip_leading_space`] when decoding from the start of a SentencePiece sequence.
     pub fn new(tokenizer: &'a Tokenizer) -> Self {
+        Self::with_strip_leading_space(tokenizer, false)
+    }
+
+    /// Creates a new streaming UTF-8 decoder backed by `tokenizer`, optionally stripping a
+    /// single leading SentencePiece dummy space (`▁`) on the first non-control token when
+    /// `add_space_prefix` is enabled.
+    pub fn with_strip_leading_space(tokenizer: &'a Tokenizer, strip_leading_space: bool) -> Self {
         Self {
             tokenizer,
             pending: Vec::with_capacity(64),
+            strip_leading_space,
+            seen_non_control: false,
         }
+    }
+
+    /// Enables or disables stripping a single leading SentencePiece dummy space (`▁`) on the
+    /// first non-control token in the stream.
+    pub fn set_strip_leading_space(&mut self, strip: bool) {
+        self.strip_leading_space = strip;
     }
 
     /// Feeds one generated `token_id` and immediately returns any newly completed valid UTF-8 text.
@@ -946,8 +990,37 @@ impl<'a> StreamingDecoder<'a> {
     /// Feeds one generated `token_id` and appends any newly completed valid UTF-8 text into `out`,
     /// avoiding per-token heap allocations when the caller reuses `out`.
     pub fn push_into(&mut self, token_id: usize, out: &mut String) -> Result<()> {
+        let tt = self.tokenizer.token_type(token_id).ok_or_else(|| {
+            GgufError::Tokenizer(format!(
+                "token_id {token_id} out of bounds for vocab size {}",
+                self.tokenizer.vocab_size()
+            ))
+        })?;
+        if matches!(tt, TokenType::Control | TokenType::Unused)
+            || self.tokenizer.tokens[token_id].is_empty()
+        {
+            return Ok(());
+        }
+
+        let mut pending_strip_space = false;
+        if !self.seen_non_control {
+            self.seen_non_control = true;
+            if self.strip_leading_space
+                && self.tokenizer.model == TokenizerModel::SentencePiece
+                && self.tokenizer.add_space_prefix
+                && self.tokenizer.spm_byte_for_token(token_id).is_none()
+                && self.tokenizer.tokens[token_id].starts_with(SENTENCEPIECE_SPACE)
+            {
+                pending_strip_space = true;
+            }
+        }
+
+        let start_len = self.pending.len();
         self.tokenizer
             .append_token_bytes(token_id, &mut self.pending)?;
+        if pending_strip_space && self.pending.get(start_len) == Some(&b' ') {
+            self.pending.remove(start_len);
+        }
         self.drain_utf8_into(false, out);
         Ok(())
     }
@@ -973,6 +1046,7 @@ impl<'a> StreamingDecoder<'a> {
     /// Discards any buffered incomplete bytes without emitting output.
     pub fn reset(&mut self) {
         self.pending.clear();
+        self.seen_non_control = false;
     }
 
     fn drain_utf8_into(&mut self, flush: bool, emitted: &mut String) {
@@ -2096,5 +2170,274 @@ mod tests {
             assert_eq!(got, String::from_utf8_lossy(&raw));
         }
         assert_eq!(buf.capacity(), initial_cap);
+    }
+
+    #[test]
+    fn streaming_decoder_strip_leading_space_and_reset_semantics() {
+        let tok = build_spm_tokenizer(
+            &[
+                ("▁h", -2.0),
+                ("▁he", -1.5),
+                ("▁hel", -1.2),
+                ("▁hell", -1.1),
+                ("▁hello", -0.5),
+                ("▁w", -2.0),
+                ("▁wo", -1.5),
+                ("▁wor", -1.2),
+                ("▁worl", -1.1),
+                ("▁world", -0.5),
+            ],
+            true,
+        );
+        let ids = tok.encode("hello world", true).unwrap();
+        assert_eq!(tok.decode(&ids).unwrap(), "hello world");
+
+        // Default StreamingDecoder preserves leading ' ' for mid-stream continuation.
+        let mut default_dec = tok.streaming_decoder();
+        let mut default_out = String::new();
+        for &id in &ids {
+            default_out.push_str(&default_dec.push(id).unwrap());
+        }
+        default_out.push_str(&default_dec.flush());
+        assert_eq!(default_out, " hello world");
+
+        // Opt-in strip_leading_space matches decode() across control/empty tokens and reset().
+        let mut strip_dec = StreamingDecoder::with_strip_leading_space(&tok, true);
+        let mut strip_out = String::new();
+        for &id in &ids {
+            strip_out.push_str(&strip_dec.push(id).unwrap());
+        }
+        strip_out.push_str(&strip_dec.flush());
+        assert_eq!(strip_out, "hello world");
+
+        // After reset(), strip_leading_space applies again to the next stream's first non-control token.
+        strip_dec.reset();
+        let mut second_out = String::new();
+        for &id in &ids {
+            second_out.push_str(&strip_dec.push(id).unwrap());
+        }
+        second_out.push_str(&strip_dec.flush());
+        assert_eq!(second_out, "hello world");
+
+        // Standalone `"▁"` token followed by `"▁world"` strips only the first dummy space.
+        let sp_id = (0..tok.vocab_size())
+            .find(|&id| tok.token_piece(id) == Some("▁"))
+            .unwrap();
+        let world_id = (0..tok.vocab_size())
+            .find(|&id| tok.token_piece(id) == Some("▁world"))
+            .unwrap();
+        strip_dec.reset();
+        assert_eq!(strip_dec.push(1).unwrap(), "");
+        assert_eq!(strip_dec.push(sp_id).unwrap(), "");
+        assert_eq!(strip_dec.push(world_id).unwrap(), " world");
+        assert_eq!(strip_dec.flush(), "");
+
+        // Explicit `<0x20>` byte token must NEVER be stripped even with strip_leading_space = true.
+        let byte_space_id = 3 + 0x20usize;
+        let a_id = (0..tok.vocab_size())
+            .find(|&id| tok.token_piece(id) == Some("a"))
+            .unwrap();
+        strip_dec.reset();
+        assert_eq!(strip_dec.push(byte_space_id).unwrap(), " ");
+        assert_eq!(strip_dec.push(a_id).unwrap(), "a");
+
+        // set_strip_leading_space toggles behavior dynamically.
+        let mut dyn_dec = StreamingDecoder::new(&tok);
+        dyn_dec.set_strip_leading_space(true);
+        assert_eq!(dyn_dec.push(ids[0]).unwrap(), "");
+        assert_eq!(dyn_dec.push(ids[1]).unwrap(), "hello");
+        assert_eq!(dyn_dec.push(ids[2]).unwrap(), " world");
+
+        // Out-of-bounds token ID does not mark seen_non_control.
+        dyn_dec.reset();
+        assert!(matches!(
+            dyn_dec.push(tok.vocab_size() + 1),
+            Err(GgufError::Tokenizer(_))
+        ));
+        assert_eq!(dyn_dec.push(ids[1]).unwrap(), "hello");
+
+        // When add_space_prefix is false, strip_leading_space must NOT strip `"▁hello"`.
+        let no_prefix_tok = build_spm_tokenizer(&[("▁hello", -0.5)], false);
+        let hello_id = (0..no_prefix_tok.vocab_size())
+            .find(|&id| no_prefix_tok.token_piece(id) == Some("▁hello"))
+            .unwrap();
+        let mut no_prefix_dec = StreamingDecoder::with_strip_leading_space(&no_prefix_tok, true);
+        assert_eq!(no_prefix_dec.push(hello_id).unwrap(), " hello");
+    }
+
+    #[test]
+    fn add_eos_token_metadata_encode_with_options_and_gpt2_pre_alias() {
+        // Default add_eos_token is false when omitted.
+        let spm_default = build_spm_tokenizer(&[("▁hi", -0.5)], true);
+        assert!(!spm_default.add_eos_token());
+        assert_eq!(
+            spm_default.encode_with_options("hi", true, false).unwrap(),
+            spm_default.encode("hi", true).unwrap()
+        );
+        let hi_bos_eos = spm_default.encode_with_options("hi", true, true).unwrap();
+        assert_eq!(hi_bos_eos.first().copied(), spm_default.bos_token_id());
+        assert_eq!(hi_bos_eos.last().copied(), spm_default.eos_token_id());
+        assert_eq!(
+            spm_default.encode_with_options("", false, true).unwrap(),
+            vec![2]
+        );
+        assert_eq!(
+            spm_default.encode_with_options("", true, true).unwrap(),
+            vec![1, 2]
+        );
+
+        // Explicit `tokenizer.ggml.add_eos_token = true` is parsed and exposed, non-bool rejected.
+        let with_eos_gguf = build_gguf_with_kvs(vec![
+            ("tokenizer.ggml.model", GgufValue::String("gpt2".into())),
+            (
+                "tokenizer.ggml.tokens",
+                GgufValue::Array(vec![
+                    GgufValue::String("a".into()),
+                    GgufValue::String("<|bos|>".into()),
+                    GgufValue::String("<|eos|>".into()),
+                ]),
+            ),
+            (
+                "tokenizer.ggml.token_type",
+                GgufValue::Array(vec![
+                    GgufValue::Int32(1),
+                    GgufValue::Int32(3),
+                    GgufValue::Int32(3),
+                ]),
+            ),
+            ("tokenizer.ggml.bos_token_id", GgufValue::Uint32(1)),
+            ("tokenizer.ggml.eos_token_id", GgufValue::Uint32(2)),
+            ("tokenizer.ggml.add_eos_token", GgufValue::Bool(true)),
+            ("tokenizer.ggml.pre", GgufValue::String("gpt2".into())),
+        ]);
+        let gpt2_eos = Tokenizer::from_gguf(&with_eos_gguf).unwrap();
+        assert!(gpt2_eos.add_eos_token());
+        assert_eq!(
+            gpt2_eos.encode_with_options("a", true, true).unwrap(),
+            vec![1, 0, 2]
+        );
+        assert_eq!(
+            gpt2_eos.encode_with_options("a", false, true).unwrap(),
+            vec![0, 2]
+        );
+
+        let bad_eos_flag = build_gguf_with_kvs(vec![
+            ("tokenizer.ggml.model", GgufValue::String("llama".into())),
+            (
+                "tokenizer.ggml.tokens",
+                GgufValue::Array(vec![GgufValue::String("a".into())]),
+            ),
+            ("tokenizer.ggml.add_eos_token", GgufValue::Uint8(1)),
+        ]);
+        assert!(matches!(
+            Tokenizer::from_gguf(&bad_eos_flag),
+            Err(GgufError::InvalidMetadataType { .. })
+        ));
+
+        // `"gpt2"` pre-tokenizer alias matches `"gpt-2"` / `"default"`, while `None` stays `None`.
+        assert_eq!(
+            Gpt2PreTokenizer::from_pre_key(Some("gpt2")),
+            Gpt2PreTokenizer::Gpt2
+        );
+        assert_eq!(
+            Gpt2PreTokenizer::from_pre_key(Some("gpt-2")),
+            Gpt2PreTokenizer::Gpt2
+        );
+        assert_eq!(
+            Gpt2PreTokenizer::from_pre_key(Some("default")),
+            Gpt2PreTokenizer::Gpt2
+        );
+        assert_eq!(Gpt2PreTokenizer::from_pre_key(None), Gpt2PreTokenizer::None);
+
+        let extra = ["'t", "do", "don", "don't", "Ġ1", "Ġ12", "Ġ123"];
+        let merges = ["' t", "Ġ 1", "Ġ1 2", "Ġ12 3", "d o", "do n", "don 't"];
+        let tok_alias = build_gpt2_tokenizer(&extra, &merges, Some("gpt2"));
+        let tok_canon = build_gpt2_tokenizer(&extra, &merges, Some("gpt-2"));
+        let tok_none = build_gpt2_tokenizer(&extra, &merges, None);
+        // Under gpt2/gpt-2 pre-tokenization, "don't" splits before "'t", preventing "don 't" merge.
+        assert_eq!(
+            tok_alias.encode("don't 123", false).unwrap(),
+            tok_canon.encode("don't 123", false).unwrap()
+        );
+        assert_ne!(
+            tok_alias.encode("don't 123", false).unwrap(),
+            tok_none.encode("don't 123", false).unwrap()
+        );
+    }
+
+    #[test]
+    fn spm_and_gpt2_torture_whitespace_newlines_multibyte_and_duplicate_merges() {
+        for add_space in [true, false] {
+            let tok = build_spm_tokenizer(
+                &[
+                    ("▁▁", -0.5),
+                    ("▁hello", -0.5),
+                    ("▁world", -0.5),
+                    ("م", -2.0),
+                    ("رح", -1.5),
+                    ("با", -1.5),
+                    ("你", -2.0),
+                    ("好", -2.0),
+                    ("🚀", -1.0),
+                ],
+                add_space,
+            );
+            for sample in [
+                "",
+                " ",
+                "   ",
+                "\t",
+                "\n",
+                " \n ",
+                "a  b",
+                "   hello   world   ",
+                "\nhello\n",
+                "\n\n",
+                "مرحبا بالعالم",
+                "你好世界",
+                "🦀🚀✨",
+                "Hi مرحبا 你好 🦀🚀✨  end!",
+            ] {
+                let ids = tok.encode(sample, false).unwrap();
+                assert_eq!(tok.decode(&ids).unwrap(), sample);
+            }
+        }
+
+        for pre in [
+            None,
+            Some("gpt2"),
+            Some("gpt-2"),
+            Some("qwen2"),
+            Some("smollm2"),
+            Some("llama-bpe"),
+        ] {
+            let tok = build_gpt2_tokenizer(&["ab", "bc", "ĠĠ"], &["a b", "b c", "a b", "Ġ Ġ"], pre);
+            let abc = tok.encode("abc", false).unwrap();
+            let pieces: Vec<&str> = abc.iter().map(|&id| tok.token_piece(id).unwrap()).collect();
+            assert_eq!(pieces, vec!["ab", "c"]);
+
+            for sample in [
+                "",
+                " ",
+                "   ",
+                "\t",
+                "\n",
+                " \n ",
+                "a  b",
+                "   hello   world   ",
+                "\nhello\n",
+                "Don't 'S 'RE 123456\r\n مرحبا 你好 🦀🚀✨ 👨‍👩‍👧‍👦",
+            ] {
+                let ids = tok.encode(sample, false).unwrap();
+                assert_eq!(tok.decode(&ids).unwrap(), sample);
+                let mut dec = tok.streaming_decoder();
+                let mut streamed = String::new();
+                for &id in &ids {
+                    streamed.push_str(&dec.push(id).unwrap());
+                }
+                streamed.push_str(&dec.flush());
+                assert_eq!(streamed, sample);
+            }
+        }
     }
 }
