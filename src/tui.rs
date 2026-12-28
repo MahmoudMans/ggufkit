@@ -260,11 +260,6 @@ impl App {
     /// Builds inspector state from an opened [`GgufFile`].
     pub fn from_gguf(gguf: &GgufFile, label: Option<String>, fit_options: &FitOptions) -> Self {
         let title = label.unwrap_or_else(|| "GGUF Inspector".to_string());
-        let architecture = gguf
-            .get_metadata("general.architecture")
-            .and_then(GgufValue::as_str)
-            .unwrap_or("unknown")
-            .to_string();
         let model_name = gguf
             .get_metadata("general.name")
             .and_then(GgufValue::as_str)
@@ -274,6 +269,12 @@ impl App {
             Ok(report) => (Some(report), None),
             Err(err) => (None, Some(err.to_string())),
         };
+        let architecture = gguf
+            .get_metadata("general.architecture")
+            .and_then(GgufValue::as_str)
+            .map(str::to_owned)
+            .or_else(|| fit_report.as_ref().map(|r| r.model.architecture.clone()))
+            .unwrap_or_else(|| "unknown".to_string());
 
         let (total_params, weights_bytes, quant_breakdown, host_total, host_avail) =
             if let Some(ref report) = fit_report {
@@ -910,7 +911,9 @@ fn draw_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
             .fit_report
             .as_ref()
             .map(|r| r.safe_budget_bytes)
-            .unwrap_or(app.host_total_ram_bytes);
+            .unwrap_or_else(|| {
+                fit::compute_safe_budget(app.host_total_ram_bytes, fit::default_headroom_pct())
+            });
         let ratio = if safe_budget == 0 {
             0.0
         } else {
@@ -1574,5 +1577,35 @@ mod tests {
         app.weights_bytes = 61;
         app.fit_report.as_mut().unwrap().safe_budget_bytes = 60;
         assert_eq!(gauge_fg_color(&app), Color::Red);
+
+        // When fit_report is None, fallback safe budget must apply platform default headroom,
+        // NOT 100% of host_total_ram_bytes.
+        app.fit_report = None;
+        app.host_total_ram_bytes = 1000;
+        let expected_fallback_budget = fit::compute_safe_budget(1000, fit::default_headroom_pct());
+        assert!(expected_fallback_budget < 1000);
+        app.weights_bytes = expected_fallback_budget + 1;
+        assert_eq!(gauge_fg_color(&app), Color::Red);
+        app.weights_bytes = expected_fallback_budget;
+        assert_eq!(gauge_fg_color(&app), Color::Yellow);
+
+        // When general.architecture is omitted but llama.* keys succeed in fit, Tab 1 shows "llama".
+        let mut no_arch = Vec::new();
+        no_arch.extend_from_slice(&GGUF_MAGIC);
+        no_arch.extend_from_slice(&3u32.to_le_bytes());
+        no_arch.extend_from_slice(&0u64.to_le_bytes());
+        no_arch.extend_from_slice(&3u64.to_le_bytes());
+        for (k, v) in [
+            ("llama.block_count", 2u32),
+            ("llama.embedding_length", 64u32),
+            ("llama.attention.head_count", 4u32),
+        ] {
+            write_string(&mut no_arch, k);
+            no_arch.extend_from_slice(&4u32.to_le_bytes());
+            no_arch.extend_from_slice(&v.to_le_bytes());
+        }
+        let no_arch_gguf = GgufFile::from_bytes(no_arch).unwrap();
+        let no_arch_app = App::from_gguf(&no_arch_gguf, None, &FitOptions::default());
+        assert_eq!(no_arch_app.architecture, "llama");
     }
 }
