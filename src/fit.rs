@@ -408,12 +408,14 @@ pub fn extract_model_memory_stats(gguf: &GgufFile) -> Result<ModelMemoryStats> {
             GgufError::BoundsOverflow("model weight byte sum overflow".to_string())
         })?;
 
-        let entry = by_type
-            .entry(info.ggml_type.name().to_string())
-            .or_insert((0, 0, 0));
-        entry.0 += 1;
-        entry.1 = entry.1.saturating_add(elems);
-        entry.2 = entry.2.saturating_add(bytes);
+        let type_name = info.ggml_type.name();
+        if let Some(entry) = by_type.get_mut(type_name) {
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(elems);
+            entry.2 = entry.2.saturating_add(bytes);
+        } else {
+            by_type.insert(type_name.to_string(), (1, elems, bytes));
+        }
     }
 
     let mut quant_breakdown: Vec<QuantBreakdown> = by_type
