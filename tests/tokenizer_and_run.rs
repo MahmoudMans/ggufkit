@@ -1208,6 +1208,248 @@ fn run_stop_conditions_eos_ctx_exhaustion_padded_vocab_and_interrupt() {
     assert!(rendered.contains("Decoded: hello"));
 }
 
+#[test]
+fn run_edge_cases_partial_utf8_flush_vocab_mismatch_max_tokens_zero_and_empty_prompt() {
+    // 1. Mid-character `--max-tokens 1` cutoff on partial 4-byte UTF-8 starter `0xF0`
+    // (byte token id = 3 + 0xF0 = 243 in build_spm_vocab): decoder.flush_into must emit U+FFFD!
+    let partial_utf8_gguf = GgufFile::from_bytes(build_runnable_synthetic_gguf(
+        "llama",
+        GgmlType::F32,
+        false,
+        false,
+        32,
+        None,
+        Some(3 + 0xF0),
+        false,
+    ))
+    .unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let stats = execute_run(
+        &partial_utf8_gguf,
+        &RunOptions {
+            prompt: "hello".into(),
+            max_tokens: 1,
+            ctx_size: 32,
+            temp: 0.0,
+            top_k: 40,
+            top_p: 0.9,
+            repeat_penalty: 1.0,
+            seed: 42,
+            threads: None,
+        },
+        &AtomicBool::new(false),
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert_eq!(stats.stop_reason, StopReason::MaxTokens);
+    assert_eq!(stats.generated_tokens, 1);
+    assert_eq!(String::from_utf8(out).unwrap(), "\u{FFFD}");
+
+    // 2. `--max-tokens 0` prefills cleanly and emits 0 decode tokens with decode_tok_s == 0.0.
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let zero_stats = execute_run(
+        &partial_utf8_gguf,
+        &RunOptions {
+            prompt: "hello".into(),
+            max_tokens: 0,
+            ctx_size: 32,
+            temp: 0.0,
+            top_k: 40,
+            top_p: 0.9,
+            repeat_penalty: 1.0,
+            seed: 42,
+            threads: None,
+        },
+        &AtomicBool::new(false),
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert_eq!(zero_stats.stop_reason, StopReason::MaxTokens);
+    assert_eq!(zero_stats.prefill_tokens, 2);
+    assert_eq!(zero_stats.generated_tokens, 0);
+    assert_eq!(zero_stats.decode_tok_s, 0.0);
+    assert!(out.is_empty());
+
+    // 3. `prompt_tokens.len() == effective_ctx` fills context during prefill -> ContextExhausted.
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let full_ctx_stats = execute_run(
+        &partial_utf8_gguf,
+        &RunOptions {
+            prompt: "hello".into(), // 2 tokens: [<s>, ▁hello]
+            max_tokens: 8,
+            ctx_size: 2,
+            temp: 0.0,
+            top_k: 40,
+            top_p: 0.9,
+            repeat_penalty: 1.0,
+            seed: 42,
+            threads: None,
+        },
+        &AtomicBool::new(false),
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert_eq!(full_ctx_stats.stop_reason, StopReason::ContextExhausted);
+    assert_eq!(full_ctx_stats.prefill_tokens, 2);
+    assert_eq!(full_ctx_stats.generated_tokens, 0);
+    assert_eq!(full_ctx_stats.ctx_used, 2);
+    assert_eq!(full_ctx_stats.ctx_max, 2);
+    assert!(out.is_empty());
+
+    // 4. `tokenizer.vocab_size() > model.config().vocab_size`: prompt containing token ID
+    // >= model_vocab fails cleanly upfront with GgufError::Inference without panicking.
+    // `build_runnable_synthetic_gguf` Llama tokenizer has 368 tokens ("▁hello" is near the end);
+    // give the embedding tensor only 260 rows so "▁hello" exceeds model.config().vocab_size.
+    let shrunk_embd_gguf = GgufFile::from_bytes(build_runnable_synthetic_gguf(
+        "llama",
+        GgmlType::F32,
+        false,
+        false,
+        32,
+        Some(260),
+        None,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(
+        execute_run(
+            &shrunk_embd_gguf,
+            &RunOptions {
+                prompt: "hello".into(),
+                max_tokens: 4,
+                ctx_size: 32,
+                temp: 0.0,
+                top_k: 40,
+                top_p: 0.9,
+                repeat_penalty: 1.0,
+                seed: 42,
+                threads: None,
+            },
+            &AtomicBool::new(false),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        ),
+        Err(GgufError::Inference(_))
+    ));
+
+    // 5. Empty prompt on a model with NO BOS and NO EOS fails cleanly with InvalidArgument.
+    let n_embd = 64u64;
+    let kv_dim = 32u64;
+    let ffn_dim = 128u64;
+    let (tokens, types, _, _, vocab_size) = build_gpt2_vocab(&[]);
+    let no_bos_eos = SyntheticGgufBuilder::new()
+        .add_kv("general.architecture", GgufValue::String("qwen2".into()))
+        .add_kv("qwen2.block_count", GgufValue::Uint32(1))
+        .add_kv("qwen2.embedding_length", GgufValue::Uint32(n_embd as u32))
+        .add_kv(
+            "qwen2.feed_forward_length",
+            GgufValue::Uint32(ffn_dim as u32),
+        )
+        .add_kv("qwen2.attention.head_count", GgufValue::Uint32(4))
+        .add_kv("qwen2.attention.head_count_kv", GgufValue::Uint32(2))
+        .add_kv(
+            "qwen2.attention.layer_norm_rms_epsilon",
+            GgufValue::Float32(1e-5),
+        )
+        .add_kv("qwen2.context_length", GgufValue::Uint32(16))
+        .add_kv("tokenizer.ggml.model", GgufValue::String("gpt2".into()))
+        .add_kv("tokenizer.ggml.tokens", GgufValue::Array(tokens))
+        .add_kv("tokenizer.ggml.token_type", GgufValue::Array(types))
+        .add_tensor_raw(
+            "token_embd.weight",
+            vec![n_embd, vocab_size as u64],
+            GgmlType::F32,
+            encode_f32(&vec![0.01; n_embd as usize * vocab_size]),
+        )
+        .add_tensor_raw(
+            "output_norm.weight",
+            vec![n_embd],
+            GgmlType::F32,
+            encode_f32(&vec![1.0; n_embd as usize]),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_norm.weight",
+            vec![n_embd],
+            GgmlType::F32,
+            encode_f32(&vec![1.0; n_embd as usize]),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_q.weight",
+            vec![n_embd, n_embd],
+            GgmlType::F32,
+            encode_f32(&vec![0.01; (n_embd * n_embd) as usize]),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_k.weight",
+            vec![n_embd, kv_dim],
+            GgmlType::F32,
+            encode_f32(&vec![0.01; (n_embd * kv_dim) as usize]),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_v.weight",
+            vec![n_embd, kv_dim],
+            GgmlType::F32,
+            encode_f32(&vec![0.01; (n_embd * kv_dim) as usize]),
+        )
+        .add_tensor_raw(
+            "blk.0.attn_output.weight",
+            vec![n_embd, n_embd],
+            GgmlType::F32,
+            encode_f32(&vec![0.01; (n_embd * n_embd) as usize]),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_norm.weight",
+            vec![n_embd],
+            GgmlType::F32,
+            encode_f32(&vec![1.0; n_embd as usize]),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_gate.weight",
+            vec![n_embd, ffn_dim],
+            GgmlType::F32,
+            encode_f32(&vec![0.01; (n_embd * ffn_dim) as usize]),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_up.weight",
+            vec![n_embd, ffn_dim],
+            GgmlType::F32,
+            encode_f32(&vec![0.01; (n_embd * ffn_dim) as usize]),
+        )
+        .add_tensor_raw(
+            "blk.0.ffn_down.weight",
+            vec![ffn_dim, n_embd],
+            GgmlType::F32,
+            encode_f32(&vec![0.01; (ffn_dim * n_embd) as usize]),
+        );
+    let no_bos_eos_gguf = GgufFile::from_bytes(no_bos_eos.build_bytes()).unwrap();
+    assert!(matches!(
+        execute_run(
+            &no_bos_eos_gguf,
+            &RunOptions {
+                prompt: String::new(),
+                max_tokens: 4,
+                ctx_size: 16,
+                temp: 0.0,
+                top_k: 40,
+                top_p: 0.9,
+                repeat_penalty: 1.0,
+                seed: 42,
+                threads: None,
+            },
+            &AtomicBool::new(false),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        ),
+        Err(GgufError::InvalidArgument(_))
+    ));
+}
+
 #[cfg(unix)]
 #[test]
 fn cli_run_handles_real_sigint_gracefully_without_corrupting_output() {
