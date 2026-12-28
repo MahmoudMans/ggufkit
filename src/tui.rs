@@ -172,7 +172,7 @@ pub struct KvEntry {
     pub value_type: String,
     /// Compact single-line representation for the table.
     pub summary: String,
-    /// Expanded representation (bounded to [`PREVIEW_ARRAY_ITEMS`] for arrays).
+    /// Expanded representation (bounded to `PREVIEW_ARRAY_ITEMS` (100) for arrays).
     pub expanded: String,
     /// Whether the summary was truncated or benefits from expanding the preview pane.
     pub is_expandable: bool,
