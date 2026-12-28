@@ -171,17 +171,25 @@ pub fn softmax_inplace(x: &mut [f32]) {
     }
 }
 
-/// Computes the SiLU (Swish-1) activation: `x / (1 + exp(-x))`.
 #[inline]
-pub fn silu(x: f32) -> f32 {
+fn silu_f64(x: f32) -> f64 {
     if x == f32::NEG_INFINITY {
         return 0.0;
     }
     let xf = f64::from(x);
-    (xf / (1.0_f64 + (-xf).exp())) as f32
+    xf / (1.0_f64 + (-xf).exp())
+}
+
+/// Computes the SiLU (Swish-1) activation: `x / (1 + exp(-x))`.
+#[inline]
+pub fn silu(x: f32) -> f32 {
+    silu_f64(x) as f32
 }
 
 /// Computes SwiGLU in-place: `gate[i] = silu(gate[i]) * up[i]`.
+///
+/// Performs the `silu(gate) * up` product in `f64` before casting to `f32` to avoid
+/// double-rounding and premature `f32` subnormal underflow on negative gate activations.
 pub fn swiglu_inplace(gate: &mut [f32], up: &[f32]) {
     assert_eq!(
         gate.len(),
@@ -191,7 +199,7 @@ pub fn swiglu_inplace(gate: &mut [f32], up: &[f32]) {
         up.len()
     );
     for (g, &u) in gate.iter_mut().zip(up.iter()) {
-        *g = silu(*g) * u;
+        *g = (silu_f64(*g) * f64::from(u)) as f32;
     }
 }
 
@@ -344,6 +352,16 @@ mod tests {
         assert_eq!(gate[0], 0.0);
         assert!((gate[1] - silu(1.0) * 2.0).abs() < 1e-6);
         assert!((gate[2] - silu(-2.0) * -3.0).abs() < 1e-6);
+
+        // Negative gates whose silu(g) is subnormal/underflows in f32 preserve precision when multiplied by large `up`.
+        let mut extreme_gate = [-105.0_f32, -110.0_f32];
+        let extreme_up = [1e38_f32, 1e38_f32];
+        let want0 = (silu_f64(-105.0) * f64::from(1e38_f32)) as f32;
+        let want1 = (silu_f64(-110.0) * f64::from(1e38_f32)) as f32;
+        swiglu_inplace(&mut extreme_gate, &extreme_up);
+        assert_eq!(extreme_gate[0], want0);
+        assert_eq!(extreme_gate[1], want1);
+        assert!(extreme_gate[1] != 0.0);
     }
 
     #[test]
