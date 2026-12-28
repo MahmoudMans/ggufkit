@@ -22,6 +22,13 @@ const MIN_KV_ENTRY_BYTES: usize = 13;
 /// `8` (name length) + `4` (n_dims) + `8` (at least 1 dim) + `4` (ggml_type) + `8` (offset).
 const MIN_TENSOR_INFO_BYTES: usize = 32;
 
+/// Maximum upfront collection pre-allocation when parsing untrusted GGUF directories.
+///
+/// Actual entry counts are still validated against remaining file bytes before parsing,
+/// while capping initial `with_capacity` prevents multi-GB speculative allocations on
+/// large corrupt files that fail on an early entry.
+const MAX_PREALLOC_ENTRIES: usize = 4096;
+
 /// Rounds `offset` up to the nearest multiple of `alignment`.
 ///
 /// Rejects `alignment == 0`, non-power-of-two alignments, and arithmetic overflow.
@@ -69,7 +76,15 @@ impl GgufFile {
     /// Opens and memory-maps a `.gguf` file from disk without loading weights into RAM.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let file = File::open(path)?;
-        let len = file.metadata()?.len();
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "GGUF path is not a regular file",
+            )
+            .into());
+        }
+        let len = meta.len();
         if len == 0 {
             return Err(GgufError::UnexpectedEof {
                 offset: 0,
@@ -77,8 +92,8 @@ impl GgufFile {
                 remaining: 0,
             });
         }
-        // SAFETY: The file is opened read-only and the mapping is never mutated.
-        // Callers are expected not to truncate or overwrite the backing file while mapped.
+        // SAFETY: `file` is an open read-only regular file of non-zero length and the mapping is
+        // never mutated. Callers must not truncate or overwrite the backing file while mapped.
         let mmap = unsafe { Mmap::map(&file)? };
         Self::parse_backing(Backing::Mmap(mmap))
     }
@@ -99,8 +114,9 @@ impl GgufFile {
                 cursor.remaining(),
                 "metadata KV",
             )?;
-            let mut metadata = Vec::with_capacity(kv_count);
-            let mut metadata_index = HashMap::with_capacity(kv_count);
+            let kv_cap = kv_count.min(MAX_PREALLOC_ENTRIES);
+            let mut metadata = Vec::with_capacity(kv_cap);
+            let mut metadata_index = HashMap::with_capacity(kv_cap);
             for idx in 0..kv_count {
                 let key = cursor.read_gguf_string()?;
                 let value_type = GgufValueType::try_from(cursor.read_u32()?)?;
@@ -115,8 +131,9 @@ impl GgufFile {
                 cursor.remaining(),
                 "tensor info",
             )?;
-            let mut tensors = Vec::with_capacity(tensor_count);
-            let mut tensor_index = HashMap::with_capacity(tensor_count);
+            let tensor_cap = tensor_count.min(MAX_PREALLOC_ENTRIES);
+            let mut tensors = Vec::with_capacity(tensor_cap);
+            let mut tensor_index = HashMap::with_capacity(tensor_cap);
             for idx in 0..tensor_count {
                 let info = TensorInfo::parse_cursor(&mut cursor)?;
                 tensor_index.insert(info.name.clone(), idx);
@@ -347,10 +364,12 @@ fn extract_alignment(
     metadata: &[(String, GgufValue)],
     metadata_index: &HashMap<String, usize>,
 ) -> Result<usize> {
-    let Some(&idx) = metadata_index.get("general.alignment") else {
+    let Some((_, value)) = metadata_index
+        .get("general.alignment")
+        .and_then(|&idx| metadata.get(idx))
+    else {
         return Ok(DEFAULT_ALIGNMENT);
     };
-    let value = &metadata[idx].1;
     let alignment = match value {
         GgufValue::Uint8(v) => usize::from(*v),
         GgufValue::Uint16(v) => usize::from(*v),

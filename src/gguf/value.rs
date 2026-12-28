@@ -10,6 +10,13 @@ use crate::gguf::header::ByteCursor;
 /// Maximum allowed nesting depth for recursive GGUF `ARRAY` values.
 pub const MAX_ARRAY_DEPTH: usize = 16;
 
+/// Maximum upfront pre-allocation for untrusted GGUF `ARRAY` vectors.
+///
+/// Exact byte-bound checks still reject impossible counts before parsing; capping initial
+/// `with_capacity` prevents multi-GB speculative allocations on large corrupt files whose
+/// array elements fail validation early.
+const MAX_ARRAY_PREALLOC: usize = 4096;
+
 /// GGUF metadata value type identifiers (`0..=12`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[repr(u32)]
@@ -181,7 +188,7 @@ impl GgufValue {
                          but only {remaining} bytes remain"
                     )));
                 }
-                let mut items = Vec::with_capacity(count);
+                let mut items = Vec::with_capacity(count.min(MAX_ARRAY_PREALLOC));
                 for _ in 0..count {
                     items.push(Self::parse_cursor(cursor, elem_type, depth + 1)?);
                 }
