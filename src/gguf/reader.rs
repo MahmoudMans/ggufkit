@@ -352,15 +352,31 @@ fn extract_alignment(
     };
     let value = &metadata[idx].1;
     let alignment = match value {
-        GgufValue::Uint32(v) => *v as usize,
+        GgufValue::Uint8(v) => usize::from(*v),
+        GgufValue::Uint16(v) => usize::from(*v),
+        GgufValue::Uint32(v) => {
+            usize::try_from(*v).map_err(|_| GgufError::InvalidAlignment(usize::MAX))?
+        }
         GgufValue::Uint64(v) => {
             usize::try_from(*v).map_err(|_| GgufError::InvalidAlignment(usize::MAX))?
+        }
+        GgufValue::Int8(v) => {
+            if *v < 0 {
+                return Err(GgufError::InvalidAlignment(0));
+            }
+            *v as usize
+        }
+        GgufValue::Int16(v) => {
+            if *v < 0 {
+                return Err(GgufError::InvalidAlignment(0));
+            }
+            *v as usize
         }
         GgufValue::Int32(v) => {
             if *v < 0 {
                 return Err(GgufError::InvalidAlignment(0));
             }
-            *v as usize
+            usize::try_from(*v).map_err(|_| GgufError::InvalidAlignment(usize::MAX))?
         }
         GgufValue::Int64(v) => {
             if *v < 0 {
@@ -512,5 +528,50 @@ mod tests {
             file.tensor_data_by_name("weight"),
             Err(GgufError::TensorOutOfBounds { .. })
         ));
+    }
+
+    #[test]
+    fn extract_alignment_supports_all_gguf_integer_types_and_rejects_negatives() {
+        let make_with_align_kv = |vt: GgufValueType, raw_val: &[u8]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&GGUF_MAGIC);
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            write_string(&mut buf, "general.alignment");
+            buf.extend_from_slice(&(vt as u32).to_le_bytes());
+            buf.extend_from_slice(raw_val);
+            buf
+        };
+
+        let cases: &[(GgufValueType, &[u8], usize)] = &[
+            (GgufValueType::Uint8, &[64u8], 64),
+            (GgufValueType::Int8, &[64i8 as u8], 64),
+            (GgufValueType::Uint16, &128u16.to_le_bytes(), 128),
+            (GgufValueType::Int16, &128i16.to_le_bytes(), 128),
+            (GgufValueType::Uint32, &256u32.to_le_bytes(), 256),
+            (GgufValueType::Int32, &256i32.to_le_bytes(), 256),
+            (GgufValueType::Uint64, &512u64.to_le_bytes(), 512),
+            (GgufValueType::Int64, &512i64.to_le_bytes(), 512),
+        ];
+        for &(vt, raw, expected) in cases {
+            let parsed = GgufFile::from_bytes(make_with_align_kv(vt, raw))
+                .unwrap_or_else(|e| panic!("alignment {vt} should parse: {e}"));
+            assert_eq!(parsed.alignment(), expected);
+        }
+
+        // Negative signed integer alignments must be rejected cleanly.
+        let neg_cases: &[(GgufValueType, &[u8])] = &[
+            (GgufValueType::Int8, &[(-32i8) as u8]),
+            (GgufValueType::Int16, &(-32i16).to_le_bytes()),
+            (GgufValueType::Int32, &(-32i32).to_le_bytes()),
+            (GgufValueType::Int64, &(-32i64).to_le_bytes()),
+        ];
+        for &(vt, raw) in neg_cases {
+            assert!(matches!(
+                GgufFile::from_bytes(make_with_align_kv(vt, raw)),
+                Err(GgufError::InvalidAlignment(0))
+            ));
+        }
     }
 }
