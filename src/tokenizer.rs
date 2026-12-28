@@ -134,19 +134,22 @@ impl TokenizerModel {
 enum Gpt2PreTokenizer {
     /// No pre-tokenization: run byte-level BPE over the entire input directly.
     None,
-    /// GPT-2 style splitting (keeps multi-digit numbers together).
+    /// GPT-2 style splitting (`'s|...| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`).
     Gpt2,
-    /// Qwen2 / SmolLM style splitting (splits individual digits `\p{N}`).
+    /// SmolLM / SmolLM2 splitting: isolate single digits `\p{N}` then apply GPT-2 rules.
+    SmolLm,
+    /// Qwen2 splitting (`(?i:'s|...)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|...`).
     Qwen2,
-    /// Llama-3 BPE style splitting (groups up to 3 digits `\p{N}{1,3}`).
+    /// Llama-3 BPE style splitting (same as Qwen2 with up to 3 digits `\p{N}{1,3}`).
     Llama3,
 }
 
 impl Gpt2PreTokenizer {
     fn from_pre_key(pre: Option<&str>) -> Self {
         match pre {
-            Some("qwen2" | "smollm") => Self::Qwen2,
-            Some("llama-bpe" | "llama3") => Self::Llama3,
+            Some("qwen2") => Self::Qwen2,
+            Some("smollm" | "smollm2") => Self::SmolLm,
+            Some("llama-bpe" | "llama3" | "llama-v3") => Self::Llama3,
             Some("gpt-2" | "default") => Self::Gpt2,
             _ => Self::None,
         }
@@ -328,10 +331,18 @@ impl Tokenizer {
                 let mut parsed = Vec::with_capacity(vocab_size);
                 for item in items {
                     let raw = match item {
-                        GgufValue::Int32(v) => i64::from(*v),
-                        GgufValue::Uint32(v) => i64::from(*v),
                         GgufValue::Int8(v) => i64::from(*v),
                         GgufValue::Uint8(v) => i64::from(*v),
+                        GgufValue::Int16(v) => i64::from(*v),
+                        GgufValue::Uint16(v) => i64::from(*v),
+                        GgufValue::Int32(v) => i64::from(*v),
+                        GgufValue::Uint32(v) => i64::from(*v),
+                        GgufValue::Int64(v) => *v,
+                        GgufValue::Uint64(v) => i64::try_from(*v).map_err(|_| {
+                            GgufError::Tokenizer(format!(
+                                "invalid tokenizer.ggml.token_type value: {v} (expected 0..=6)"
+                            ))
+                        })?,
                         other => {
                             return Err(GgufError::InvalidMetadataType {
                                 key: "tokenizer.ggml.token_type".to_string(),
@@ -369,14 +380,19 @@ impl Tokenizer {
             }
         }
 
-        // Build BPE vocabulary lookup excluding Control, Unused, and Byte tokens so normal text
-        // never merges into control tokens or `<0xNN>` byte fallbacks.
+        // Build BPE vocabulary lookup excluding Control, Unused, and active SentencePiece
+        // `<0xNN>` byte-fallback tokens so normal text never merges into control or byte tokens.
         let mut bpe_token_to_id = HashMap::with_capacity(vocab_size);
         for (id, (piece, &tt)) in tokens.iter().zip(token_types.iter()).enumerate() {
+            let is_spm_byte_fallback = model == TokenizerModel::SentencePiece
+                && (tt == TokenType::Byte
+                    || parse_spm_byte_token(piece)
+                        .is_some_and(|b| spm_byte_tokens[b as usize] == Some(id)));
             if matches!(
                 tt,
                 TokenType::Normal | TokenType::UserDefined | TokenType::Undefined
-            ) {
+            ) && !is_spm_byte_fallback
+            {
                 bpe_token_to_id.entry(piece.clone()).or_insert(id);
             }
         }
@@ -392,9 +408,9 @@ impl Tokenizer {
                         "invalid tokenizer.ggml.merges entry at index {rank}: {entry:?} (expected \"<left> <right>\")"
                     )));
                 };
-                if left.is_empty() || right.is_empty() {
+                if left.is_empty() || right.is_empty() || right.contains(' ') {
                     return Err(GgufError::Tokenizer(format!(
-                        "invalid tokenizer.ggml.merges entry at index {rank}: {entry:?} (empty merge side)"
+                        "invalid tokenizer.ggml.merges entry at index {rank}: {entry:?} (expected exactly two space-separated non-empty tokens)"
                     )));
                 }
                 merged_buf.clear();
@@ -541,14 +557,16 @@ impl Tokenizer {
                     self.vocab_size()
                 ))
             })?;
-            if matches!(tt, TokenType::Control | TokenType::Unused) {
+            if matches!(tt, TokenType::Control | TokenType::Unused)
+                || self.tokens[token_id].is_empty()
+            {
                 continue;
             }
             if !seen_non_control {
                 seen_non_control = true;
                 if self.model == TokenizerModel::SentencePiece
                     && self.add_space_prefix
-                    && tt != TokenType::Byte
+                    && self.spm_byte_for_token(token_id).is_none()
                     && self.tokens[token_id].starts_with(SENTENCEPIECE_SPACE)
                 {
                     strip_dummy_space = true;
@@ -578,6 +596,21 @@ impl Tokenizer {
         StreamingDecoder::new(self)
     }
 
+    fn spm_byte_for_token(&self, token_id: usize) -> Option<u8> {
+        if self.model != TokenizerModel::SentencePiece {
+            return None;
+        }
+        let piece = self.tokens.get(token_id)?;
+        let byte = parse_spm_byte_token(piece)?;
+        if self.token_types[token_id] == TokenType::Byte
+            || self.spm_byte_tokens[byte as usize] == Some(token_id)
+        {
+            Some(byte)
+        } else {
+            None
+        }
+    }
+
     /// Appends the raw decoded bytes for a single token into `dst`.
     ///
     /// Control and unused tokens emit zero bytes.
@@ -595,11 +628,9 @@ impl Tokenizer {
 
         match self.model {
             TokenizerModel::SentencePiece => {
-                if tt == TokenType::Byte {
-                    if let Some(byte) = parse_spm_byte_token(piece) {
-                        dst.push(byte);
-                        return Ok(());
-                    }
+                if let Some(byte) = self.spm_byte_for_token(token_id) {
+                    dst.push(byte);
+                    return Ok(());
                 }
                 for ch in piece.chars() {
                     if ch == SENTENCEPIECE_SPACE {
@@ -706,7 +737,17 @@ impl Tokenizer {
             if let Some(&id) = self.bpe_token_to_id.get(slice) {
                 out.push(id);
             } else {
-                for &byte in slice.as_bytes() {
+                let bytes = slice.as_bytes();
+                let has_any_byte_tok = bytes
+                    .iter()
+                    .any(|&b| self.spm_byte_tokens[b as usize].is_some());
+                if !has_any_byte_tok {
+                    if let Some(unk_id) = self.unk_token_id {
+                        out.push(unk_id);
+                        continue;
+                    }
+                }
+                for &byte in bytes {
                     self.push_spm_byte_fallback(byte, out)?;
                 }
             }
@@ -888,7 +929,7 @@ impl<'a> StreamingDecoder<'a> {
     pub fn new(tokenizer: &'a Tokenizer) -> Self {
         Self {
             tokenizer,
-            pending: Vec::new(),
+            pending: Vec::with_capacity(64),
         }
     }
 
@@ -897,15 +938,31 @@ impl<'a> StreamingDecoder<'a> {
     /// Incomplete trailing multi-byte UTF-8 prefixes (1–3 bytes) remain buffered until subsequent
     /// tokens supply the remaining continuation bytes or [`Self::flush`] is called on EOS.
     pub fn push(&mut self, token_id: usize) -> Result<String> {
+        let mut emitted = String::new();
+        self.push_into(token_id, &mut emitted)?;
+        Ok(emitted)
+    }
+
+    /// Feeds one generated `token_id` and appends any newly completed valid UTF-8 text into `out`,
+    /// avoiding per-token heap allocations when the caller reuses `out`.
+    pub fn push_into(&mut self, token_id: usize, out: &mut String) -> Result<()> {
         self.tokenizer
             .append_token_bytes(token_id, &mut self.pending)?;
-        Ok(self.drain_utf8(false))
+        self.drain_utf8_into(false, out);
+        Ok(())
     }
 
     /// Flushes any remaining buffered bytes on end-of-stream (EOS), replacing incomplete UTF-8
     /// sequences with `U+FFFD` (`\u{FFFD}`) and clearing the internal buffer.
     pub fn flush(&mut self) -> String {
-        self.drain_utf8(true)
+        let mut emitted = String::new();
+        self.flush_into(&mut emitted);
+        emitted
+    }
+
+    /// Flushes any remaining buffered bytes on end-of-stream (EOS) directly into `out`.
+    pub fn flush_into(&mut self, out: &mut String) {
+        self.drain_utf8_into(true, out);
     }
 
     /// Returns `true` if incomplete UTF-8 bytes are currently buffered waiting for more tokens.
@@ -918,8 +975,7 @@ impl<'a> StreamingDecoder<'a> {
         self.pending.clear();
     }
 
-    fn drain_utf8(&mut self, flush: bool) -> String {
-        let mut emitted = String::new();
+    fn drain_utf8_into(&mut self, flush: bool, emitted: &mut String) {
         while !self.pending.is_empty() {
             match std::str::from_utf8(&self.pending) {
                 Ok(valid) => {
@@ -952,22 +1008,153 @@ impl<'a> StreamingDecoder<'a> {
                 }
             }
         }
-        emitted
     }
 }
 
-/// Lossless pure-Rust pre-tokenizer matching GPT-2 / Qwen2 / Llama-3 regex splitting rules
-/// when `tokenizer.ggml.pre` is set. Every byte of `text` belongs to exactly one output slice.
+/// Lossless pure-Rust pre-tokenizer matching GPT-2, SmolLM2, Qwen2, and Llama-3 regex splitting
+/// rules when `tokenizer.ggml.pre` is set. Every byte of `text` belongs to exactly one slice.
 fn pretokenize_gpt2(text: &str, mode: Gpt2PreTokenizer) -> Vec<&str> {
     let mut chunks = Vec::new();
+    match mode {
+        Gpt2PreTokenizer::None => {
+            if !text.is_empty() {
+                chunks.push(text);
+            }
+        }
+        Gpt2PreTokenizer::Gpt2 => pretokenize_gpt2_style(text, &mut chunks),
+        Gpt2PreTokenizer::SmolLm => pretokenize_smollm(text, &mut chunks),
+        Gpt2PreTokenizer::Qwen2 => pretokenize_cl100k_style(text, 1, &mut chunks),
+        Gpt2PreTokenizer::Llama3 => pretokenize_cl100k_style(text, 3, &mut chunks),
+    }
+    chunks
+}
+
+/// SmolLM / SmolLM2 pre-tokenizer: isolates every single `\p{N}` digit first, then applies
+/// standard GPT-2 splitting rules to each non-digit span.
+fn pretokenize_smollm<'a>(text: &'a str, chunks: &mut Vec<&'a str>) {
+    let mut span_start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if is_unicode_number(ch) {
+            if idx > span_start {
+                pretokenize_gpt2_style(&text[span_start..idx], chunks);
+            }
+            let next = idx + ch.len_utf8();
+            chunks.push(&text[idx..next]);
+            span_start = next;
+        }
+    }
+    if span_start < text.len() {
+        pretokenize_gpt2_style(&text[span_start..], chunks);
+    }
+}
+
+/// Standard GPT-2 pre-tokenizer:
+/// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
+fn pretokenize_gpt2_style<'a>(text: &'a str, chunks: &mut Vec<&'a str>) {
     let mut pos = 0usize;
     let len = text.len();
 
     while pos < len {
         let rest = &text[pos..];
 
-        // 1. English contractions: (?i:'s|'t|'re|'ve|'m|'ll|'d)
-        if let Some(clen) = match_contraction(rest) {
+        // 1. Case-sensitive English contractions: 's|'t|'re|'ve|'m|'ll|'d
+        if let Some(clen) = match_contraction(rest, false) {
+            chunks.push(&text[pos..pos + clen]);
+            pos += clen;
+            continue;
+        }
+
+        let mut chars = rest.char_indices();
+        let (_, first) = chars
+            .next()
+            .expect("pos < len guarantees at least one char");
+        let first_end = first.len_utf8();
+
+        // 2. Letters: " ?\p{L}+"
+        if is_unicode_letter(first) {
+            let end = take_while_end(rest, first_end, is_unicode_letter);
+            chunks.push(&text[pos..pos + end]);
+            pos += end;
+            continue;
+        }
+        if first == ' ' {
+            if let Some((_, second)) = chars.clone().next() {
+                if is_unicode_letter(second) {
+                    let end =
+                        take_while_end(rest, first_end + second.len_utf8(), is_unicode_letter);
+                    chunks.push(&text[pos..pos + end]);
+                    pos += end;
+                    continue;
+                }
+            }
+        }
+
+        // 3. Numbers: " ?\p{N}+"
+        if is_unicode_number(first) {
+            let end = take_while_end(rest, first_end, is_unicode_number);
+            chunks.push(&text[pos..pos + end]);
+            pos += end;
+            continue;
+        }
+        if first == ' ' {
+            if let Some((_, second)) = chars.clone().next() {
+                if is_unicode_number(second) {
+                    let end =
+                        take_while_end(rest, first_end + second.len_utf8(), is_unicode_number);
+                    chunks.push(&text[pos..pos + end]);
+                    pos += end;
+                    continue;
+                }
+            }
+        }
+
+        // 4. Punctuation/symbols: " ?[^\s\p{L}\p{N}]+"
+        let punct_start = if first == ' ' {
+            match chars.clone().next() {
+                Some((_, next_ch)) if is_punct_or_symbol(next_ch) => Some(first_end),
+                _ => None,
+            }
+        } else if is_punct_or_symbol(first) {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(pstart) = punct_start {
+            let end = take_while_end(rest, pstart, is_punct_or_symbol);
+            chunks.push(&text[pos..pos + end]);
+            pos += end;
+            continue;
+        }
+
+        // 5. Whitespace: "\s+(?!\S)|\s+"
+        let ws_end = take_while_end(rest, 0, char::is_whitespace);
+        debug_assert!(ws_end > 0, "remaining character must be whitespace");
+        let ws_slice = &rest[..ws_end];
+        if ws_end < rest.len() {
+            if let Some((last_ws_start, _)) = ws_slice.char_indices().last() {
+                if last_ws_start > 0 {
+                    chunks.push(&text[pos..pos + last_ws_start]);
+                    pos += last_ws_start;
+                    continue;
+                }
+            }
+        }
+        chunks.push(&text[pos..pos + ws_end]);
+        pos += ws_end;
+    }
+}
+
+/// Qwen2 (`max_digits = 1`) and Llama-3 (`max_digits = 3`) pre-tokenizer:
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,M}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+fn pretokenize_cl100k_style<'a>(text: &'a str, max_digits: usize, chunks: &mut Vec<&'a str>) {
+    let mut pos = 0usize;
+    let len = text.len();
+
+    while pos < len {
+        let rest = &text[pos..];
+
+        // 1. Case-insensitive English contractions: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if let Some(clen) = match_contraction(rest, true) {
             chunks.push(&text[pos..pos + clen]);
             pos += clen;
             continue;
@@ -980,17 +1167,17 @@ fn pretokenize_gpt2(text: &str, mode: Gpt2PreTokenizer) -> Vec<&str> {
         let first_end = first.len_utf8();
 
         // 2. [^\r\n\p{L}\p{N}]?\p{L}+
-        if first.is_alphabetic() {
-            let end = take_while_end(rest, first_end, char::is_alphabetic);
+        if is_unicode_letter(first) {
+            let end = take_while_end(rest, first_end, is_unicode_letter);
             chunks.push(&text[pos..pos + end]);
             pos += end;
             continue;
         }
-        if first != '\r' && first != '\n' && !first.is_numeric() {
+        if first != '\r' && first != '\n' && !is_unicode_number(first) {
             if let Some((_, second)) = chars.clone().next() {
-                if second.is_alphabetic() {
+                if is_unicode_letter(second) {
                     let end =
-                        take_while_end(rest, first_end + second.len_utf8(), char::is_alphabetic);
+                        take_while_end(rest, first_end + second.len_utf8(), is_unicode_letter);
                     chunks.push(&text[pos..pos + end]);
                     pos += end;
                     continue;
@@ -998,16 +1185,11 @@ fn pretokenize_gpt2(text: &str, mode: Gpt2PreTokenizer) -> Vec<&str> {
             }
         }
 
-        // 3. Numbers: \p{N} (Qwen2/SmolLM), \p{N}{1,3} (Llama3), or \p{N}+ (GPT-2)
-        if first.is_numeric() {
-            let max_digits = match mode {
-                Gpt2PreTokenizer::Qwen2 => 1,
-                Gpt2PreTokenizer::Llama3 => 3,
-                Gpt2PreTokenizer::Gpt2 | Gpt2PreTokenizer::None => usize::MAX,
-            };
+        // 3. Numbers: \p{N} (Qwen2) or \p{N}{1,3} (Llama3)
+        if is_unicode_number(first) {
             let mut end = first_end;
             for (count, (idx, ch)) in (1usize..).zip(rest[first_end..].char_indices()) {
-                if count >= max_digits || !ch.is_numeric() {
+                if count >= max_digits || !is_unicode_number(ch) {
                     break;
                 }
                 end = first_end + idx + ch.len_utf8();
@@ -1060,13 +1242,23 @@ fn pretokenize_gpt2(text: &str, mode: Gpt2PreTokenizer) -> Vec<&str> {
         chunks.push(&text[pos..pos + ws_end]);
         pos += ws_end;
     }
+}
 
-    chunks
+#[inline]
+fn is_unicode_number(ch: char) -> bool {
+    ch.is_numeric()
+}
+
+/// Strictly disjoint from [`is_unicode_number`] so Unicode `Nl` (e.g. Roman numeral `Ⅰ`)
+/// classifies under `\p{N}` rather than `\p{L}`, matching PCRE2/tiktoken semantics.
+#[inline]
+fn is_unicode_letter(ch: char) -> bool {
+    ch.is_alphabetic() && !ch.is_numeric()
 }
 
 #[inline]
 fn is_punct_or_symbol(ch: char) -> bool {
-    !ch.is_whitespace() && !ch.is_alphabetic() && !ch.is_numeric()
+    !ch.is_whitespace() && !is_unicode_letter(ch) && !is_unicode_number(ch)
 }
 
 fn take_while_end(s: &str, start: usize, pred: fn(char) -> bool) -> usize {
@@ -1080,17 +1272,25 @@ fn take_while_end(s: &str, start: usize, pred: fn(char) -> bool) -> usize {
     end
 }
 
-fn match_contraction(s: &str) -> Option<usize> {
+fn match_contraction(s: &str, case_insensitive: bool) -> Option<usize> {
     let bytes = s.as_bytes();
     if bytes.first() != Some(&b'\'') || bytes.len() < 2 {
         return None;
     }
-    let b1 = bytes[1].to_ascii_lowercase();
+    let b1 = if case_insensitive {
+        bytes[1].to_ascii_lowercase()
+    } else {
+        bytes[1]
+    };
     if matches!(b1, b's' | b't' | b'm' | b'd') {
         return Some(2);
     }
     if bytes.len() >= 3 {
-        let b2 = bytes[2].to_ascii_lowercase();
+        let b2 = if case_insensitive {
+            bytes[2].to_ascii_lowercase()
+        } else {
+            bytes[2]
+        };
         if matches!((b1, b2), (b'r', b'e') | (b'v', b'e') | (b'l', b'l')) {
             return Some(3);
         }
@@ -1128,10 +1328,20 @@ impl PartialOrd for SpmBigram {
     }
 }
 
+#[inline]
+fn canonical_score(score: f32) -> f32 {
+    // Normalize `-0.0` to `+0.0` so signed zeros tie numerically and break left-to-right.
+    if score == 0.0 {
+        0.0
+    } else {
+        score
+    }
+}
+
 impl Ord for SpmBigram {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.score
-            .total_cmp(&other.score)
+        canonical_score(self.score)
+            .total_cmp(&canonical_score(other.score))
             .then_with(|| other.left.cmp(&self.left))
             .then_with(|| other.right.cmp(&self.right))
             .then_with(|| self.size.cmp(&other.size))
@@ -1228,13 +1438,29 @@ fn read_optional_token_id(gguf: &GgufFile, key: &str, vocab_size: usize) -> Resu
     let Some(val) = gguf.get_metadata(key) else {
         return Ok(None);
     };
-    let id = val
-        .as_usize()
-        .ok_or_else(|| GgufError::InvalidMetadataType {
-            key: key.to_string(),
-            expected: "unsigned integer",
-            actual: val.value_type().to_string(),
-        })?;
+    let id = match val {
+        GgufValue::Uint8(v) => usize::from(*v),
+        GgufValue::Uint16(v) => usize::from(*v),
+        GgufValue::Uint32(v) => usize::try_from(*v)
+            .map_err(|_| GgufError::Tokenizer(format!("{key} ({v}) overflows usize")))?,
+        GgufValue::Uint64(v) => usize::try_from(*v)
+            .map_err(|_| GgufError::Tokenizer(format!("{key} ({v}) overflows usize")))?,
+        GgufValue::Int8(v) => usize::try_from(*v)
+            .map_err(|_| GgufError::Tokenizer(format!("{key} ({v}) must be non-negative")))?,
+        GgufValue::Int16(v) => usize::try_from(*v)
+            .map_err(|_| GgufError::Tokenizer(format!("{key} ({v}) must be non-negative")))?,
+        GgufValue::Int32(v) => usize::try_from(*v)
+            .map_err(|_| GgufError::Tokenizer(format!("{key} ({v}) must be non-negative")))?,
+        GgufValue::Int64(v) => usize::try_from(*v)
+            .map_err(|_| GgufError::Tokenizer(format!("{key} ({v}) must be non-negative")))?,
+        other => {
+            return Err(GgufError::InvalidMetadataType {
+                key: key.to_string(),
+                expected: "integer",
+                actual: other.value_type().to_string(),
+            });
+        }
+    };
     if id >= vocab_size {
         return Err(GgufError::Tokenizer(format!(
             "{key} ({id}) is out of bounds for vocab size {vocab_size}"
@@ -1268,8 +1494,14 @@ mod tests {
 
     fn write_value(buf: &mut Vec<u8>, value: &GgufValue) {
         match value {
+            GgufValue::Uint8(v) => buf.push(*v),
+            GgufValue::Int8(v) => buf.push(*v as u8),
+            GgufValue::Uint16(v) => buf.extend_from_slice(&v.to_le_bytes()),
+            GgufValue::Int16(v) => buf.extend_from_slice(&v.to_le_bytes()),
             GgufValue::Uint32(v) => buf.extend_from_slice(&v.to_le_bytes()),
             GgufValue::Int32(v) => buf.extend_from_slice(&v.to_le_bytes()),
+            GgufValue::Uint64(v) => buf.extend_from_slice(&v.to_le_bytes()),
+            GgufValue::Int64(v) => buf.extend_from_slice(&v.to_le_bytes()),
             GgufValue::Float32(v) => buf.extend_from_slice(&v.to_le_bytes()),
             GgufValue::Bool(v) => buf.push(u8::from(*v)),
             GgufValue::String(s) => write_string(buf, s),
@@ -1561,5 +1793,308 @@ mod tests {
         let sample = "Don't stop!  12345\r\n  hello\t\tworld 🚀 're 'M";
         let chunks = pretokenize_gpt2(sample, Gpt2PreTokenizer::Qwen2);
         assert_eq!(chunks.concat(), sample);
+    }
+
+    #[test]
+    fn pretokenizer_matches_exact_gpt2_smollm_qwen2_and_llama3_rules() {
+        // GPT-2 (`gpt-2` / `default`): case-sensitive contractions, space-only prefix,
+        // grouped digits with optional space, no newline attachment to punctuation or \s*[\r\n]+.
+        assert_eq!(
+            pretokenize_gpt2("(hello)", Gpt2PreTokenizer::Gpt2),
+            vec!["(", "hello", ")"]
+        );
+        assert_eq!(
+            pretokenize_gpt2(" 123", Gpt2PreTokenizer::Gpt2),
+            vec![" 123"]
+        );
+        assert_eq!(
+            pretokenize_gpt2("  123", Gpt2PreTokenizer::Gpt2),
+            vec![" ", " 123"]
+        );
+        assert_eq!(
+            pretokenize_gpt2("!\n", Gpt2PreTokenizer::Gpt2),
+            vec!["!", "\n"]
+        );
+        assert_eq!(
+            pretokenize_gpt2(" !\n\n", Gpt2PreTokenizer::Gpt2),
+            vec![" !", "\n\n"]
+        );
+        assert_eq!(
+            pretokenize_gpt2("A'S", Gpt2PreTokenizer::Gpt2),
+            vec!["A", "'", "S"]
+        );
+        assert_eq!(
+            pretokenize_gpt2("a'b", Gpt2PreTokenizer::Gpt2),
+            vec!["a", "'", "b"]
+        );
+        assert_eq!(
+            pretokenize_gpt2(" \n  hello", Gpt2PreTokenizer::Gpt2),
+            vec![" \n ", " hello"]
+        );
+        assert_eq!(
+            pretokenize_gpt2("   \n\n  ", Gpt2PreTokenizer::Gpt2),
+            vec!["   \n\n  "]
+        );
+        assert_eq!(
+            pretokenize_gpt2("\thello", Gpt2PreTokenizer::Gpt2),
+            vec!["\t", "hello"]
+        );
+        assert_eq!(
+            pretokenize_gpt2(" \r\nhello", Gpt2PreTokenizer::Gpt2),
+            vec![" \r", "\n", "hello"]
+        );
+
+        // SmolLM2 (`smollm` / `smollm2`): individual digits + GPT-2 rules (NOT Qwen2 rules).
+        assert_eq!(
+            pretokenize_gpt2("(hello)", Gpt2PreTokenizer::SmolLm),
+            vec!["(", "hello", ")"]
+        );
+        assert_eq!(
+            pretokenize_gpt2("!\n", Gpt2PreTokenizer::SmolLm),
+            vec!["!", "\n"]
+        );
+        assert_eq!(
+            pretokenize_gpt2("A'S", Gpt2PreTokenizer::SmolLm),
+            vec!["A", "'", "S"]
+        );
+        assert_eq!(
+            pretokenize_gpt2(" 123", Gpt2PreTokenizer::SmolLm),
+            vec![" ", "1", "2", "3"]
+        );
+        assert_eq!(
+            pretokenize_gpt2("  12", Gpt2PreTokenizer::SmolLm),
+            vec!["  ", "1", "2"]
+        );
+        assert_eq!(
+            pretokenize_gpt2("Don't stop! 42", Gpt2PreTokenizer::SmolLm),
+            vec!["Don", "'t", " stop", "!", " ", "4", "2"]
+        );
+
+        // Qwen2 (`qwen2`): case-insensitive contractions, [^\r\n\p{L}\p{N}]?\p{L}+, single digit,
+        // punctuation swallows [\r\n]*, and \s*[\r\n]+ splits after newlines.
+        assert_eq!(
+            pretokenize_gpt2("(hello)", Gpt2PreTokenizer::Qwen2),
+            vec!["(hello", ")"]
+        );
+        assert_eq!(
+            pretokenize_gpt2(" 123", Gpt2PreTokenizer::Qwen2),
+            vec![" ", "1", "2", "3"]
+        );
+        assert_eq!(
+            pretokenize_gpt2("!\n", Gpt2PreTokenizer::Qwen2),
+            vec!["!\n"]
+        );
+        assert_eq!(
+            pretokenize_gpt2("A'S", Gpt2PreTokenizer::Qwen2),
+            vec!["A", "'S"]
+        );
+        assert_eq!(
+            pretokenize_gpt2(" \n  hello", Gpt2PreTokenizer::Qwen2),
+            vec![" \n", " ", " hello"]
+        );
+        assert_eq!(
+            pretokenize_gpt2("   \n\n  ", Gpt2PreTokenizer::Qwen2),
+            vec!["   \n\n", "  "]
+        );
+        assert_eq!(
+            pretokenize_gpt2("\thello", Gpt2PreTokenizer::Qwen2),
+            vec!["\thello"]
+        );
+        assert_eq!(
+            pretokenize_gpt2("\t!hello", Gpt2PreTokenizer::Qwen2),
+            vec!["\t", "!hello"]
+        );
+
+        // Llama-3 (`llama-bpe` / `llama3`): groups up to 3 digits.
+        assert_eq!(
+            pretokenize_gpt2("12345", Gpt2PreTokenizer::Llama3),
+            vec!["123", "45"]
+        );
+
+        // Unicode Nl (Roman numeral 'Ⅰ', U+2160) is \p{N}, disjoint from \p{L}.
+        assert_eq!(
+            pretokenize_gpt2(" Ⅰ", Gpt2PreTokenizer::Qwen2),
+            vec![" ", "Ⅰ"]
+        );
+        assert_eq!(
+            pretokenize_gpt2(" Ⅰ", Gpt2PreTokenizer::SmolLm),
+            vec![" ", "Ⅰ"]
+        );
+        assert_eq!(pretokenize_gpt2(" Ⅰ", Gpt2PreTokenizer::Gpt2), vec![" Ⅰ"]);
+    }
+
+    #[test]
+    fn sentencepiece_hardening_fallback_types_signed_zero_single_unk_and_empty_tokens() {
+        // 1. `<0xNN>` byte tokens marked Normal (1) instead of Byte (6) must still round-trip
+        // emojis as raw UTF-8 bytes and must NOT hijack literal `"<0x41>"`.
+        let mut tokens = vec![
+            GgufValue::String("<unk>".into()),
+            GgufValue::String("<s>".into()),
+            GgufValue::String("</s>".into()),
+            GgufValue::String("".into()), // empty normal token at id 3
+        ];
+        let mut scores = vec![
+            GgufValue::Float32(0.0),
+            GgufValue::Float32(0.0),
+            GgufValue::Float32(0.0),
+            GgufValue::Float32(-5.0),
+        ];
+        let mut types = vec![
+            GgufValue::Int16(2),
+            GgufValue::Int16(3),
+            GgufValue::Int16(3),
+            GgufValue::Int16(1),
+        ];
+        for b in 0u8..=255 {
+            tokens.push(GgufValue::String(format!("<0x{b:02X}>")));
+            scores.push(GgufValue::Float32(0.0));
+            types.push(GgufValue::Int16(1)); // intentionally Normal instead of Byte!
+        }
+        for (piece, score) in [
+            ("▁", -10.0),
+            ("▁h", -2.0),
+            ("▁hi", -1.0),
+            ("a", -10.0),
+            ("b", -10.0),
+            ("c", -10.0),
+            ("<", -10.0),
+            ("0", -10.0),
+            ("x", -10.0),
+            ("4", -10.0),
+            ("1", -10.0),
+            (">", -10.0),
+            ("ab", -0.0_f32), // signed negative zero
+            ("bc", 0.0_f32),  // positive zero -> must tie with -0.0 and lose to leftmost "ab"!
+        ] {
+            tokens.push(GgufValue::String(piece.into()));
+            scores.push(GgufValue::Float32(score));
+            types.push(GgufValue::Int16(1));
+        }
+
+        let gguf = build_gguf_with_kvs(vec![
+            ("tokenizer.ggml.model", GgufValue::String("llama".into())),
+            ("tokenizer.ggml.tokens", GgufValue::Array(tokens)),
+            ("tokenizer.ggml.scores", GgufValue::Array(scores)),
+            ("tokenizer.ggml.token_type", GgufValue::Array(types)),
+            ("tokenizer.ggml.unknown_token_id", GgufValue::Int32(0)),
+            ("tokenizer.ggml.bos_token_id", GgufValue::Int32(1)),
+            ("tokenizer.ggml.eos_token_id", GgufValue::Int32(2)),
+        ]);
+        let tok = Tokenizer::from_gguf(&gguf).expect("signed Int32 IDs and Int16 types must load");
+
+        let rocket_ids = tok.encode("🚀", false).unwrap();
+        assert_eq!(tok.decode(&rocket_ids).unwrap(), "🚀");
+
+        let lit_ids = tok.encode("<0x41>", false).unwrap();
+        assert_eq!(tok.decode(&lit_ids).unwrap(), "<0x41>");
+
+        // Signed -0.0 vs +0.0 tie breaks left-to-right ("ab" before "bc").
+        let abc = tok.encode("abc", false).unwrap();
+        let abc_pieces: Vec<&str> = abc.iter().map(|&id| tok.token_piece(id).unwrap()).collect();
+        assert_eq!(abc_pieces, vec!["▁", "ab", "c"]);
+
+        // Empty normal token (id 3) between BOS and "▁hi" must not break dummy-space stripping.
+        let hi_id = (0..tok.vocab_size())
+            .find(|&id| tok.token_piece(id) == Some("▁hi"))
+            .unwrap();
+        assert_eq!(tok.decode(&[1, 3, hi_id]).unwrap(), "hi");
+
+        // 2. Unknown 4-byte emoji with NO `<0xNN>` tokens and `unk_token_id = Some(0)` emits ONE `<unk>`.
+        let no_bytes_gguf = build_gguf_with_kvs(vec![
+            ("tokenizer.ggml.model", GgufValue::String("llama".into())),
+            (
+                "tokenizer.ggml.tokens",
+                GgufValue::Array(vec![
+                    GgufValue::String("<unk>".into()),
+                    GgufValue::String("▁".into()),
+                    GgufValue::String("a".into()),
+                ]),
+            ),
+            (
+                "tokenizer.ggml.token_type",
+                GgufValue::Array(vec![
+                    GgufValue::Int32(2),
+                    GgufValue::Int32(1),
+                    GgufValue::Int32(1),
+                ]),
+            ),
+            ("tokenizer.ggml.unknown_token_id", GgufValue::Uint32(0)),
+            ("tokenizer.ggml.add_space_prefix", GgufValue::Bool(false)),
+        ]);
+        let no_bytes_tok = Tokenizer::from_gguf(&no_bytes_gguf).unwrap();
+        assert_eq!(no_bytes_tok.encode("🚀", false).unwrap(), vec![0]);
+
+        // 3. Negative token IDs must be rejected cleanly.
+        let neg_bos = build_gguf_with_kvs(vec![
+            ("tokenizer.ggml.model", GgufValue::String("llama".into())),
+            (
+                "tokenizer.ggml.tokens",
+                GgufValue::Array(vec![GgufValue::String("a".into())]),
+            ),
+            ("tokenizer.ggml.bos_token_id", GgufValue::Int32(-1)),
+        ]);
+        assert!(matches!(
+            Tokenizer::from_gguf(&neg_bos),
+            Err(GgufError::Tokenizer(_))
+        ));
+    }
+
+    #[test]
+    fn gpt2_rejects_multi_space_merge_handles_large_input_and_reuses_streaming_buffer() {
+        // Malformed merge with >1 space ("a b c") must be rejected even if "ab c" is in vocab.
+        let multi_space = build_gguf_with_kvs(vec![
+            ("tokenizer.ggml.model", GgufValue::String("gpt2".into())),
+            (
+                "tokenizer.ggml.tokens",
+                GgufValue::Array(vec![
+                    GgufValue::String("a".into()),
+                    GgufValue::String("b".into()),
+                    GgufValue::String("c".into()),
+                    GgufValue::String("a b".into()),
+                    GgufValue::String("ab c".into()),
+                ]),
+            ),
+            (
+                "tokenizer.ggml.merges",
+                GgufValue::Array(vec![GgufValue::String("a b c".into())]),
+            ),
+        ]);
+        assert!(matches!(
+            Tokenizer::from_gguf(&multi_space),
+            Err(GgufError::Tokenizer(_))
+        ));
+
+        // Large repeated-character input scales cleanly in O(N log N) without blowup.
+        let tok = build_gpt2_tokenizer(&["aa", "aaaa"], &["a a", "aa aa"], None);
+        let big = "a".repeat(20_000);
+        let big_ids = tok.encode(&big, false).unwrap();
+        assert_eq!(big_ids.len(), 5_000);
+        assert_eq!(tok.decode(&big_ids).unwrap(), big);
+
+        // StreamingDecoder::push_into / flush_into matches String::from_utf8_lossy across
+        // overlong, surrogate, and out-of-range invalid UTF-8 sequences without reallocating.
+        let mut dec = tok.streaming_decoder();
+        let mut buf = String::with_capacity(64);
+        let initial_cap = buf.capacity();
+        for seq in [
+            vec![0xC0usize, 0xAF],           // overlong '/'
+            vec![0xED, 0xA0, 0x80],          // UTF-16 surrogate U+D800
+            vec![0xF4, 0x90, 0x80, 0x80],    // > U+10FFFF
+            vec![0xF0, 0x9F, b'a' as usize], // truncated emoji followed by valid ASCII
+        ] {
+            let mut got = String::new();
+            for &id in &seq {
+                buf.clear();
+                dec.push_into(id, &mut buf).unwrap();
+                got.push_str(&buf);
+            }
+            buf.clear();
+            dec.flush_into(&mut buf);
+            got.push_str(&buf);
+
+            let raw: Vec<u8> = seq.iter().map(|&b| b as u8).collect();
+            assert_eq!(got, String::from_utf8_lossy(&raw));
+        }
+        assert_eq!(buf.capacity(), initial_cap);
     }
 }

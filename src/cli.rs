@@ -264,6 +264,12 @@ pub fn execute_run(
             prompt_tokens.len()
         )));
     }
+    let model_vocab = model.config().vocab_size;
+    if let Some(&bad_tok) = prompt_tokens.iter().find(|&&tok| tok >= model_vocab) {
+        return Err(GgufError::Inference(format!(
+            "prompt token_id {bad_tok} exceeds model vocab_size ({model_vocab})"
+        )));
+    }
 
     let mut kv_cache = model.new_kv_cache(effective_ctx)?;
     let mut scratch = model.new_scratch(effective_ctx)?;
@@ -320,6 +326,7 @@ pub fn execute_run(
 
     if !stopped_in_prefill && options.max_tokens > 0 && pos < effective_ctx {
         let mut decoder = tokenizer.streaming_decoder();
+        let mut piece_buf = String::with_capacity(64);
         loop {
             if interrupted.load(Ordering::Relaxed) {
                 stop_reason = StopReason::Interrupted;
@@ -340,9 +347,10 @@ pub fn execute_run(
                 break;
             }
 
-            let piece = decoder.push(next_token)?;
-            if !piece.is_empty() {
-                stdout.write_all(piece.as_bytes())?;
+            piece_buf.clear();
+            decoder.push_into(next_token, &mut piece_buf)?;
+            if !piece_buf.is_empty() {
+                stdout.write_all(piece_buf.as_bytes())?;
                 stdout.flush()?;
             }
 
@@ -376,9 +384,10 @@ pub fn execute_run(
             pos += 1;
         }
 
-        let tail = decoder.flush();
-        if !tail.is_empty() {
-            stdout.write_all(tail.as_bytes())?;
+        piece_buf.clear();
+        decoder.flush_into(&mut piece_buf);
+        if !piece_buf.is_empty() {
+            stdout.write_all(piece_buf.as_bytes())?;
             stdout.flush()?;
         }
     }
