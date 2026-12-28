@@ -662,6 +662,12 @@ pub fn encode_q4_k_block(
     block
 }
 
+/// Copies the 12-byte packed scale/min table from a `Q4_K` super-block without fallible slice casts.
+#[inline]
+fn extract_q4_k_scales(block: &[u8; Q4_K_BLOCK_BYTES]) -> [u8; K_SCALE_SIZE] {
+    std::array::from_fn(|i| block[4 + i])
+}
+
 /// Dequantizes a row of GGML `Q4_K` super-blocks (`256` elements / `144` bytes) into `dst`,
 /// matching llama.cpp `dequantize_row_q4_K`.
 ///
@@ -690,12 +696,12 @@ pub fn dequantize_row_q4_k(src: &[u8], dst: &mut [f32]) {
     for (block, out_block) in src_blocks.iter().zip(dst_blocks.iter_mut()) {
         let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
         let dmin = f16::from_le_bytes([block[2], block[3]]).to_f32();
-        let scales: &[u8; K_SCALE_SIZE] = block[4..16].try_into().expect("fixed 12-byte slice");
+        let scales = extract_q4_k_scales(block);
         let qs = &block[16..144];
 
         for chunk in 0..4 {
-            let (sc1, m1) = get_scale_min_k4(2 * chunk, scales);
-            let (sc2, m2) = get_scale_min_k4(2 * chunk + 1, scales);
+            let (sc1, m1) = get_scale_min_k4(2 * chunk, &scales);
+            let (sc2, m2) = get_scale_min_k4(2 * chunk + 1, &scales);
             let d1 = d * f32::from(sc1);
             let min1 = dmin * f32::from(m1);
             let d2 = d * f32::from(sc2);
@@ -749,12 +755,12 @@ pub(crate) fn vec_dot_q4_k_scalar(weights_row: &[u8], x: &[f32]) -> f32 {
     for (block, x_block) in w_blocks.iter().zip(x_blocks.iter()) {
         let d = f64::from(f16::from_le_bytes([block[0], block[1]]).to_f32());
         let dmin = f64::from(f16::from_le_bytes([block[2], block[3]]).to_f32());
-        let scales: &[u8; K_SCALE_SIZE] = block[4..16].try_into().expect("fixed 12-byte slice");
+        let scales = extract_q4_k_scales(block);
         let qs = &block[16..144];
 
         for chunk in 0..4 {
-            let (sc1, m1) = get_scale_min_k4(2 * chunk, scales);
-            let (sc2, m2) = get_scale_min_k4(2 * chunk + 1, scales);
+            let (sc1, m1) = get_scale_min_k4(2 * chunk, &scales);
+            let (sc2, m2) = get_scale_min_k4(2 * chunk + 1, &scales);
             let d1 = d * f64::from(sc1);
             let min1 = dmin * f64::from(m1);
             let d2 = d * f64::from(sc2);
@@ -789,8 +795,8 @@ mod neon {
     };
 
     use super::{
-        get_scale_min_k4, K_SCALE_SIZE, Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES,
-        QK4_0, QK8_0, QK_K,
+        extract_q4_k_scales, get_scale_min_k4, Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES,
+        Q8_0_BLOCK_BYTES, QK4_0, QK8_0, QK_K,
     };
     use half::f16;
 
@@ -982,14 +988,13 @@ mod neon {
             for (block, x_block) in w_blocks.iter().zip(x_blocks.iter()) {
                 let d = f64::from(f16::from_le_bytes([block[0], block[1]]).to_f32());
                 let dmin = f64::from(f16::from_le_bytes([block[2], block[3]]).to_f32());
-                let scales: &[u8; K_SCALE_SIZE] =
-                    block[4..16].try_into().expect("fixed 12-byte slice");
+                let scales = extract_q4_k_scales(block);
                 let qs = &block[16..144];
                 let mut acc = vdupq_n_f64(0.0);
 
                 for chunk in 0..4 {
-                    let (sc1, m1) = get_scale_min_k4(2 * chunk, scales);
-                    let (sc2, m2) = get_scale_min_k4(2 * chunk + 1, scales);
+                    let (sc1, m1) = get_scale_min_k4(2 * chunk, &scales);
+                    let (sc2, m2) = get_scale_min_k4(2 * chunk + 1, &scales);
                     let d1_v = vdupq_n_f64(d * f64::from(sc1));
                     let m1_v = vdupq_n_f64(dmin * f64::from(m1));
                     let d2_v = vdupq_n_f64(d * f64::from(sc2));

@@ -651,8 +651,12 @@ impl fmt::Display for FitReport {
                 row.ctx_len.to_string()
             };
             let cell = |idx: usize| -> String {
-                let entry = &row.entries[idx];
-                format!("{} ({})", format_bytes(entry.total_bytes), entry.verdict)
+                match row.entries.get(idx) {
+                    Some(entry) => {
+                        format!("{} ({})", format_bytes(entry.total_bytes), entry.verdict)
+                    }
+                    None => "n/a".to_string(),
+                }
             };
             writeln!(
                 f,

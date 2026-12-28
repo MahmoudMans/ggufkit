@@ -82,7 +82,7 @@ pub const fn gpt2_char_to_byte(ch: char) -> Option<u8> {
 
 /// Encodes an arbitrary byte slice into its GPT-2 / Qwen byte-level Unicode string.
 pub fn gpt2_bytes_to_unicode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &b in bytes {
         out.push(gpt2_byte_to_char(b));
     }
@@ -796,7 +796,7 @@ impl Tokenizer {
             return Ok(());
         }
 
-        let mut encoded = String::with_capacity(chunk.len() * 2);
+        let mut encoded = String::with_capacity(chunk.len().saturating_mul(2));
         let mut symbols: Vec<Symbol> = Vec::with_capacity(chunk.len());
         for &byte in chunk {
             let start = encoded.len();
@@ -986,9 +986,9 @@ impl<'a> StreamingDecoder<'a> {
                 Err(err) => {
                     let valid_up_to = err.valid_up_to();
                     if valid_up_to > 0 {
-                        let prefix = std::str::from_utf8(&self.pending[..valid_up_to])
-                            .expect("valid_up_to prefix is guaranteed valid UTF-8");
-                        emitted.push_str(prefix);
+                        if let Ok(prefix) = std::str::from_utf8(&self.pending[..valid_up_to]) {
+                            emitted.push_str(prefix);
+                        }
                         self.pending.drain(..valid_up_to);
                         continue;
                     }
@@ -1065,9 +1065,9 @@ fn pretokenize_gpt2_style<'a>(text: &'a str, chunks: &mut Vec<&'a str>) {
         }
 
         let mut chars = rest.char_indices();
-        let (_, first) = chars
-            .next()
-            .expect("pos < len guarantees at least one char");
+        let Some((_, first)) = chars.next() else {
+            break;
+        };
         let first_end = first.len_utf8();
 
         // 2. Letters: " ?\p{L}+"
@@ -1161,9 +1161,9 @@ fn pretokenize_cl100k_style<'a>(text: &'a str, max_digits: usize, chunks: &mut V
         }
 
         let mut chars = rest.char_indices();
-        let (_, first) = chars
-            .next()
-            .expect("pos < len guarantees at least one char");
+        let Some((_, first)) = chars.next() else {
+            break;
+        };
         let first_end = first.len_utf8();
 
         // 2. [^\r\n\p{L}\p{N}]?\p{L}+

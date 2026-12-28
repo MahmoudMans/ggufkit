@@ -472,7 +472,8 @@ impl App {
             KeyCode::Char('l')
                 if self.active_tab == Tab::Tensors && !self.layer_filters.is_empty() =>
             {
-                self.layer_filter_idx = (self.layer_filter_idx + 1) % self.layer_filters.len();
+                let len = self.layer_filters.len();
+                self.layer_filter_idx = ((self.layer_filter_idx % len) + 1) % len;
                 self.refresh_tensor_view();
             }
             _ => {}
@@ -1086,8 +1087,8 @@ fn draw_metadata(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let rows: Vec<Row<'_>> = app
             .kv_filtered
             .iter()
-            .map(|&idx| {
-                let entry = &app.kv_entries[idx];
+            .filter_map(|&idx| app.kv_entries.get(idx))
+            .map(|entry| {
                 let key_text = if entry.is_expandable {
                     format!("+ {}", entry.key)
                 } else {
@@ -1129,16 +1130,20 @@ fn draw_metadata(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 
     if show_preview && sections[2].height >= 3 {
-        let entry_idx = app.kv_filtered[app.kv_selected.min(app.kv_filtered.len() - 1)];
-        let entry = &app.kv_entries[entry_idx];
-        let preview = Paragraph::new(entry.expanded.as_str())
-            .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(format!(" Preview: {} ({}) ", entry.key, entry.value_type)),
-            );
-        frame.render_widget(preview, sections[2]);
+        if let Some(entry) = app
+            .kv_filtered
+            .get(app.kv_selected.min(app.kv_filtered.len() - 1))
+            .and_then(|&entry_idx| app.kv_entries.get(entry_idx))
+        {
+            let preview = Paragraph::new(entry.expanded.as_str())
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(format!(" Preview: {} ({}) ", entry.key, entry.value_type)),
+                );
+            frame.render_widget(preview, sections[2]);
+        }
     }
 }
 
@@ -1151,7 +1156,8 @@ fn draw_tensors(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let filtered_bytes: u64 = app
         .tensor_filtered
         .iter()
-        .map(|&idx| app.tensors[idx].size_bytes)
+        .filter_map(|&idx| app.tensors.get(idx))
+        .map(|row| row.size_bytes)
         .fold(0u64, u64::saturating_add);
 
     if sections[0].height > 0 {
@@ -1195,8 +1201,8 @@ fn draw_tensors(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let rows: Vec<Row<'_>> = app
             .tensor_filtered
             .iter()
-            .map(|&idx| {
-                let row = &app.tensors[idx];
+            .filter_map(|&idx| app.tensors.get(idx))
+            .map(|row| {
                 Row::new([
                     Cell::from(row.name.as_str()),
                     Cell::from(row.shape.as_str()),
