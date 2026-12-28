@@ -227,6 +227,19 @@ pub fn verify_gguf_file(gguf: &GgufFile) -> VerifyReport {
             }
         };
 
+        let block_elems = info.ggml_type.block_elems();
+        if let Some(&ne0) = info.dims.first() {
+            if !ne0.is_multiple_of(block_elems as u64) {
+                issues.push(VerifyIssue::InvalidElements {
+                    name: info.name.clone(),
+                    reason: format!(
+                        "inner-most dimension dims[0]={ne0} is not divisible by block size {block_elems} ({})",
+                        info.ggml_type
+                    ),
+                });
+            }
+        }
+
         let Some(abs_start) = data_start.checked_add(info.offset) else {
             issues.push(VerifyIssue::Overflow {
                 name: info.name.clone(),
@@ -425,5 +438,21 @@ mod tests {
             .issues
             .iter()
             .any(|i| matches!(i, VerifyIssue::OutOfBounds { name, .. } if name == "oob")));
+    }
+
+    #[test]
+    fn detects_multidim_row_width_not_divisible_by_block_size() {
+        // 2D Q4_0 tensor [16, 2] has 32 total elements (divisible by 32), but dims[0] = 16
+        // is NOT divisible by Q4_0 block_elems (32), violating GGML row quantization layout.
+        let raw = build_with_tensors(&[("bad_row_q4", &[16, 2], GgmlType::Q4_0, 0)], 18);
+        let report = verify_gguf_file(&GgufFile::from_bytes(raw).unwrap());
+        assert!(!report.ok);
+        assert!(report.issues.iter().any(|i| {
+            matches!(
+                i,
+                VerifyIssue::InvalidElements { name, reason }
+                    if name == "bad_row_q4" && reason.contains("dims[0]=16")
+            )
+        }));
     }
 }
