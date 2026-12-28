@@ -33,6 +33,9 @@ const PREVIEW_ARRAY_ITEMS: usize = 100;
 /// Maximum string characters included in the compact table summary.
 const SUMMARY_STRING_CHARS: usize = 80;
 
+/// Maximum string characters included in the expanded preview pane.
+const PREVIEW_STRING_CHARS: usize = 4096;
+
 /// Active inspector tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -675,7 +678,10 @@ fn format_scalar_compact(value: &GgufValue) -> String {
         GgufValue::Int32(v) => v.to_string(),
         GgufValue::Float32(v) => format!("{v}"),
         GgufValue::Bool(v) => v.to_string(),
-        GgufValue::String(s) => format!("{s:?}"),
+        GgufValue::String(s) => {
+            let (bounded, _) = truncate_chars(s, SUMMARY_STRING_CHARS);
+            format!("{bounded:?}")
+        }
         GgufValue::Array(items) => format!("[array; {} items]", items.len()),
         GgufValue::Uint64(v) => v.to_string(),
         GgufValue::Int64(v) => v.to_string(),
@@ -697,7 +703,8 @@ fn format_value_bounded(value: &GgufValue) -> (String, String, bool) {
     match value {
         GgufValue::String(s) => {
             let (summary, truncated) = truncate_chars(s, SUMMARY_STRING_CHARS);
-            (summary, s.clone(), truncated)
+            let (expanded, _) = truncate_chars(s, PREVIEW_STRING_CHARS);
+            (summary, expanded, truncated)
         }
         GgufValue::Array(items) => {
             let total = items.len();
@@ -953,7 +960,10 @@ fn draw_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 .iter()
                 .take(8)
                 .map(|q| {
-                    let pct = ((q.bytes as f64 / app.weights_bytes as f64) * 100.0).round() as u64;
+                    let pct = (((q.bytes as f64 / app.weights_bytes as f64) * 100.0)
+                        .clamp(0.0, 100.0)
+                        .round() as u64)
+                        .min(100);
                     (q.ggml_type.as_str(), pct)
                 })
                 .collect();
@@ -1102,6 +1112,7 @@ fn draw_metadata(frame: &mut Frame<'_>, area: Rect, app: &App) {
             })
             .collect();
 
+        let row_count = rows.len();
         let table = Table::new(
             rows,
             [
@@ -1123,8 +1134,8 @@ fn draw_metadata(frame: &mut Frame<'_>, area: Rect, app: &App) {
         );
 
         let mut state = TableState::default();
-        if !app.kv_filtered.is_empty() {
-            state.select(Some(app.kv_selected.min(app.kv_filtered.len() - 1)));
+        if row_count > 0 {
+            state.select(Some(app.kv_selected.min(row_count - 1)));
         }
         frame.render_stateful_widget(table, sections[1], &mut state);
     }
@@ -1213,6 +1224,7 @@ fn draw_tensors(frame: &mut Frame<'_>, area: Rect, app: &App) {
             })
             .collect();
 
+        let row_count = rows.len();
         let table = Table::new(
             rows,
             [
@@ -1236,8 +1248,8 @@ fn draw_tensors(frame: &mut Frame<'_>, area: Rect, app: &App) {
         );
 
         let mut state = TableState::default();
-        if !app.tensor_filtered.is_empty() {
-            state.select(Some(app.tensor_selected.min(app.tensor_filtered.len() - 1)));
+        if row_count > 0 {
+            state.select(Some(app.tensor_selected.min(row_count - 1)));
         }
         frame.render_stateful_widget(table, sections[1], &mut state);
     }
