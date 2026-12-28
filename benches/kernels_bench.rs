@@ -1,4 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{
+    black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput,
+};
 use ggufkit::gguf::GgmlType;
 use ggufkit::ops::{self, RopeMode};
 use ggufkit::quant::{
@@ -64,10 +66,9 @@ fn bench_core_ops(c: &mut Criterion) {
     let x = make_data(2048, 7);
     let w = make_data(2048, 19);
     let mut out = vec![0.0_f32; 2048];
-    let mut logits = make_data(4096, 41);
-    let mut rope_inter = make_data(1024, 53);
-    let mut rope_split = rope_inter.clone();
-    let mut gate = make_data(4096, 61);
+    let logits_init = make_data(4096, 41);
+    let rope_init = make_data(1024, 53);
+    let gate_init = make_data(4096, 61);
     let up = make_data(4096, 67);
 
     let mut group = c.benchmark_group("core_ops");
@@ -75,34 +76,48 @@ fn bench_core_ops(c: &mut Criterion) {
         b.iter(|| ops::rmsnorm(black_box(&mut out), black_box(&x), black_box(&w), 1e-5));
     });
     group.bench_function("softmax_4096", |b| {
-        b.iter(|| {
-            ops::softmax_inplace(black_box(&mut logits));
-        });
+        b.iter_batched_ref(
+            || logits_init.clone(),
+            |logits| ops::softmax_inplace(black_box(logits.as_mut_slice())),
+            BatchSize::SmallInput,
+        );
     });
     group.bench_function("rope_interleaved_1024_hd64", |b| {
-        b.iter(|| {
-            ops::rope_inplace(
-                black_box(&mut rope_inter),
-                128,
-                64,
-                10_000.0,
-                RopeMode::Interleaved,
-            );
-        });
+        b.iter_batched_ref(
+            || rope_init.clone(),
+            |rope_inter| {
+                ops::rope_inplace(
+                    black_box(rope_inter.as_mut_slice()),
+                    128,
+                    64,
+                    10_000.0,
+                    RopeMode::Interleaved,
+                );
+            },
+            BatchSize::SmallInput,
+        );
     });
     group.bench_function("rope_halfsplit_1024_hd64", |b| {
-        b.iter(|| {
-            ops::rope_inplace(
-                black_box(&mut rope_split),
-                128,
-                64,
-                1_000_000.0,
-                RopeMode::HalfSplit,
-            );
-        });
+        b.iter_batched_ref(
+            || rope_init.clone(),
+            |rope_split| {
+                ops::rope_inplace(
+                    black_box(rope_split.as_mut_slice()),
+                    128,
+                    64,
+                    1_000_000.0,
+                    RopeMode::HalfSplit,
+                );
+            },
+            BatchSize::SmallInput,
+        );
     });
     group.bench_function("swiglu_4096", |b| {
-        b.iter(|| ops::swiglu_inplace(black_box(&mut gate), black_box(&up)));
+        b.iter_batched_ref(
+            || gate_init.clone(),
+            |gate| ops::swiglu_inplace(black_box(gate.as_mut_slice()), black_box(&up)),
+            BatchSize::SmallInput,
+        );
     });
     group.finish();
 }
