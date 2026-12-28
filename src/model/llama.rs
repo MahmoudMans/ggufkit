@@ -146,28 +146,17 @@ impl ScratchBuffers {
             ))
         })?;
 
-        for (label, len) in [
-            ("x", config.n_embd),
-            ("xb2", q_dim),
-            ("k", kv_dim),
-            ("att", att_len),
-            ("hb", config.ffn_dim),
-            ("logits", config.vocab_size),
-        ] {
-            check_f32_alloc(label, len)?;
-        }
-
         Ok(Self {
-            x: vec![0.0; config.n_embd],
-            xb: vec![0.0; config.n_embd],
-            xb2: vec![0.0; q_dim],
-            q: vec![0.0; q_dim],
-            k: vec![0.0; kv_dim],
-            v: vec![0.0; kv_dim],
-            att: vec![0.0; att_len],
-            hb: vec![0.0; config.ffn_dim],
-            hb2: vec![0.0; config.ffn_dim],
-            logits: vec![0.0; config.vocab_size],
+            x: alloc_zeroed_f32("x", config.n_embd)?,
+            xb: alloc_zeroed_f32("xb", config.n_embd)?,
+            xb2: alloc_zeroed_f32("xb2", q_dim)?,
+            q: alloc_zeroed_f32("q", q_dim)?,
+            k: alloc_zeroed_f32("k", kv_dim)?,
+            v: alloc_zeroed_f32("v", kv_dim)?,
+            att: alloc_zeroed_f32("att", att_len)?,
+            hb: alloc_zeroed_f32("hb", config.ffn_dim)?,
+            hb2: alloc_zeroed_f32("hb2", config.ffn_dim)?,
+            logits: alloc_zeroed_f32("logits", config.vocab_size)?,
             max_ctx_len,
         })
     }
@@ -494,7 +483,7 @@ fn add_inplace(dst: &mut [f32], src: &[f32]) {
     }
 }
 
-fn check_f32_alloc(label: &str, len: usize) -> Result<()> {
+fn alloc_zeroed_f32(label: &str, len: usize) -> Result<Vec<f32>> {
     let bytes = len.checked_mul(size_of::<f32>()).ok_or_else(|| {
         GgufError::BoundsOverflow(format!(
             "buffer '{label}' byte size overflows usize ({len} f32 elements)"
@@ -505,7 +494,14 @@ fn check_f32_alloc(label: &str, len: usize) -> Result<()> {
             "buffer '{label}' size ({bytes} bytes) exceeds isize::MAX"
         )));
     }
-    Ok(())
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|err| {
+        GgufError::BoundsOverflow(format!(
+            "buffer '{label}' allocation failed ({len} f32 elements): {err}"
+        ))
+    })?;
+    buf.resize(len, 0.0);
+    Ok(buf)
 }
 
 fn load_matrix<'a>(
@@ -541,8 +537,7 @@ fn load_vector(gguf: &GgufFile, name: &str, expected_len: usize) -> Result<Vec<f
         });
     }
     let tensor = QuantTensorRef::from_tensor_info(gguf, info)?;
-    check_f32_alloc(name, expected_len)?;
-    let mut dst = vec![0.0_f32; expected_len];
+    let mut dst = alloc_zeroed_f32(name, expected_len)?;
     tensor.dequantize_row(0, &mut dst)?;
     Ok(dst)
 }

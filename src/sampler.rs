@@ -148,6 +148,16 @@ fn penalize_logit(logit: &mut f32, repeat_penalty: f32) {
     }
 }
 
+fn try_vec_with_capacity<T>(label: &str, cap: usize) -> Result<Vec<T>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(cap).map_err(|err| {
+        GgufError::BoundsOverflow(format!(
+            "sampler buffer '{label}' allocation failed (capacity {cap}): {err}"
+        ))
+    })?;
+    Ok(buf)
+}
+
 /// Stateful, reproducible token sampler powered by [`ChaCha8Rng`].
 ///
 /// Reuses internal scratch buffers across calls to avoid steady-state per-token allocations.
@@ -200,10 +210,10 @@ impl Sampler {
         Ok(Self {
             config,
             rng,
-            work_logits: Vec::with_capacity(vocab_size),
-            penalty_tokens: Vec::with_capacity(penalty_cap),
-            candidates: Vec::with_capacity(candidates_cap),
-            probs: Vec::with_capacity(probs_cap),
+            work_logits: try_vec_with_capacity("work_logits", vocab_size)?,
+            penalty_tokens: try_vec_with_capacity("penalty_tokens", penalty_cap)?,
+            candidates: try_vec_with_capacity("candidates", candidates_cap)?,
+            probs: try_vec_with_capacity("probs", probs_cap)?,
         })
     }
 

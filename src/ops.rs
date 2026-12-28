@@ -11,16 +11,22 @@ use crate::quant::QuantTensorRef;
 /// Minimum output row count (`ne1`) before [`matvec`] parallelizes across rayon workers.
 pub const MATVEC_PAR_THRESHOLD: usize = 64;
 
+/// Maximum worker threads permitted when building an isolated [`rayon::ThreadPool`].
+///
+/// Prevents capacity-overflow panics inside Rayon's worker registry and OS thread exhaustion
+/// when untrusted or hostile CLI `--threads` values are passed.
+pub const MAX_THREADS: usize = 1024;
+
 /// Builds an isolated [`rayon::ThreadPool`] with `num_threads` workers.
 ///
 /// Using isolated pools allows CLI subcommands such as `run --threads N` and
 /// `bench --threads 1,4,8` to switch thread counts freely within a single process
 /// without conflicting with Rayon's one-time global pool initialization.
 pub fn build_thread_pool(num_threads: usize) -> Result<rayon::ThreadPool> {
-    if num_threads == 0 {
-        return Err(GgufError::InvalidArgument(
-            "threads must be greater than 0".to_string(),
-        ));
+    if num_threads == 0 || num_threads > MAX_THREADS {
+        return Err(GgufError::InvalidArgument(format!(
+            "threads must be in 1..={MAX_THREADS}, got {num_threads}"
+        )));
     }
     rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
@@ -74,7 +80,7 @@ pub fn matvec(out: &mut [f32], weights: QuantTensorRef<'_>, x: &[f32]) {
     );
 
     if out.len() >= MATVEC_PAR_THRESHOLD && rayon::current_num_threads() > 1 {
-        let chunk_size = (out.len() / (rayon::current_num_threads() * 4)).clamp(1, 32);
+        let chunk_size = (out.len() / rayon::current_num_threads().saturating_mul(4)).clamp(1, 32);
         out.par_chunks_mut(chunk_size)
             .enumerate()
             .for_each(|(chunk_idx, chunk)| {

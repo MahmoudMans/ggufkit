@@ -54,19 +54,35 @@ impl KvCache {
                 "KvCache byte size overflows usize ({total_elems} f32 elements)"
             ))
         })?;
-        if single_bytes > isize::MAX as usize {
+        if single_bytes > isize::MAX as usize || single_bytes.checked_mul(2).is_none() {
             return Err(GgufError::BoundsOverflow(format!(
                 "KvCache buffer size ({single_bytes} bytes) exceeds isize::MAX"
             )));
         }
+
+        let mut k = Vec::new();
+        k.try_reserve_exact(total_elems).map_err(|err| {
+            GgufError::BoundsOverflow(format!(
+                "KvCache K allocation failed ({total_elems} f32 elements): {err}"
+            ))
+        })?;
+        k.resize(total_elems, 0.0);
+
+        let mut v = Vec::new();
+        v.try_reserve_exact(total_elems).map_err(|err| {
+            GgufError::BoundsOverflow(format!(
+                "KvCache V allocation failed ({total_elems} f32 elements): {err}"
+            ))
+        })?;
+        v.resize(total_elems, 0.0);
 
         Ok(Self {
             n_layers,
             max_ctx_len,
             kv_dim,
             layer_stride,
-            k: vec![0.0; total_elems],
-            v: vec![0.0; total_elems],
+            k,
+            v,
         })
     }
 
