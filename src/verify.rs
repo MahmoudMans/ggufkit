@@ -1,5 +1,6 @@
 //! Structural integrity, bounds, alignment, overlap, and SHA-256 verifier for GGUF files.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -56,6 +57,10 @@ pub enum VerifyIssue {
         second_start: u64,
         second_end: u64,
     },
+    /// A metadata key appears more than once in the GGUF metadata directory.
+    DuplicateMetadataKey { key: String },
+    /// A tensor name appears more than once in the GGUF tensor directory.
+    DuplicateTensor { name: String },
 }
 
 impl fmt::Display for VerifyIssue {
@@ -111,6 +116,12 @@ impl fmt::Display for VerifyIssue {
                 f,
                 "overlap between '{first}' [{first_start}, {first_end}) and '{second}' [{second_start}, {second_end})"
             ),
+            Self::DuplicateMetadataKey { key } => {
+                write!(f, "duplicate metadata key '{key}'")
+            }
+            Self::DuplicateTensor { name } => {
+                write!(f, "duplicate tensor name '{name}'")
+            }
         }
     }
 }
@@ -186,10 +197,23 @@ pub fn verify_gguf_file(gguf: &GgufFile) -> VerifyReport {
         });
     }
 
+    let mut seen_keys: HashSet<&str> = HashSet::with_capacity(gguf.metadata().len());
+    for (key, _) in gguf.metadata() {
+        if !seen_keys.insert(key.as_str()) {
+            issues.push(VerifyIssue::DuplicateMetadataKey { key: key.clone() });
+        }
+    }
+
     let mut total_tensor_bytes: u64 = 0;
     let mut ranges: Vec<(u64, u64, &str)> = Vec::with_capacity(gguf.tensors().len());
+    let mut seen_tensors: HashSet<&str> = HashSet::with_capacity(gguf.tensors().len());
 
     for info in gguf.tensors() {
+        if !seen_tensors.insert(info.name.as_str()) {
+            issues.push(VerifyIssue::DuplicateTensor {
+                name: info.name.clone(),
+            });
+        }
         if alignment != 0 && !info.offset.is_multiple_of(align_u64) {
             issues.push(VerifyIssue::MisalignedTensor {
                 name: info.name.clone(),
@@ -459,5 +483,39 @@ mod tests {
                 } if name == "bad_row_q4"
             )
         }));
+    }
+
+    #[test]
+    fn detects_duplicate_metadata_keys_and_duplicate_tensor_names() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes()); // 2 tensors with same name
+        buf.extend_from_slice(&2u64.to_le_bytes()); // 2 KVs with same key
+
+        for val in ["first", "second"] {
+            write_string(&mut buf, "general.name");
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            write_string(&mut buf, val);
+        }
+        for offset in [0u64, 32u64] {
+            write_string(&mut buf, "dup.weight");
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&8u64.to_le_bytes());
+            buf.extend_from_slice(&(GgmlType::F32 as u32).to_le_bytes());
+            buf.extend_from_slice(&offset.to_le_bytes());
+        }
+        let start = align_up(buf.len(), 32).unwrap();
+        buf.resize(start + 64, 0);
+
+        let report = verify_gguf_file(&GgufFile::from_bytes(buf).unwrap());
+        assert!(!report.ok);
+        assert!(report.issues.iter().any(|i| {
+            matches!(i, VerifyIssue::DuplicateMetadataKey { key } if key == "general.name")
+        }));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| matches!(i, VerifyIssue::DuplicateTensor { name } if name == "dup.weight")));
     }
 }
