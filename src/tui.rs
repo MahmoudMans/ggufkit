@@ -916,12 +916,10 @@ fn draw_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
         } else {
             (app.weights_bytes as f64 / safe_budget as f64).clamp(0.0, 1.0)
         };
-        let gauge_color = if ratio <= 0.85 {
-            Color::Green
-        } else if ratio < 1.0 {
-            Color::Yellow
-        } else {
-            Color::Red
+        let gauge_color = match fit::classify_verdict(app.weights_bytes, safe_budget) {
+            FitVerdict::Fits => Color::Green,
+            FitVerdict::Tight => Color::Yellow,
+            FitVerdict::Oom => Color::Red,
         };
         let gauge_label = format!(
             "{} / {} safe (RAM: {} free / {} total)",
@@ -1535,5 +1533,46 @@ mod tests {
         }
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         assert!(buffer_text(&terminal).contains("0 / 4 tensors"));
+    }
+
+    #[test]
+    fn overview_ram_gauge_color_matches_exact_fits_tight_oom_boundaries() {
+        let gguf = build_sample_gguf();
+        let mut app = App::from_gguf(&gguf, Some("sample.gguf".into()), &FitOptions::default());
+
+        let gauge_fg_color = |app: &App| -> Color {
+            let backend = ratatui::backend::TestBackend::new(100, 35);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            let buf = terminal.backend().buffer();
+            // Gauge lives in top-right panel (x in 61..99, y in 4..9). Look for non-Reset fg on filled bar.
+            for y in 4..9 {
+                for x in 61..99 {
+                    let cell = &buf[(x, y)];
+                    if matches!(cell.fg, Color::Green | Color::Yellow | Color::Red) {
+                        return cell.fg;
+                    }
+                    if matches!(cell.bg, Color::Green | Color::Yellow | Color::Red) {
+                        return cell.bg;
+                    }
+                }
+            }
+            panic!("expected Green/Yellow/Red gauge styling in Host RAM panel");
+        };
+
+        // Exact 85% boundary (51 / 60): must be Green (FITS)
+        app.weights_bytes = 51;
+        app.fit_report.as_mut().unwrap().safe_budget_bytes = 60;
+        assert_eq!(gauge_fg_color(&app), Color::Green);
+
+        // Exact 100% boundary (60 / 60): must be Yellow (TIGHT), NOT Red (OOM)
+        app.weights_bytes = 60;
+        app.fit_report.as_mut().unwrap().safe_budget_bytes = 60;
+        assert_eq!(gauge_fg_color(&app), Color::Yellow);
+
+        // Above 100% (61 / 60): must be Red (OOM)
+        app.weights_bytes = 61;
+        app.fit_report.as_mut().unwrap().safe_budget_bytes = 60;
+        assert_eq!(gauge_fg_color(&app), Color::Red);
     }
 }
