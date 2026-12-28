@@ -307,16 +307,19 @@ impl TensorInfo {
 
     /// Exact encoded byte size of this tensor's payload.
     ///
-    /// Returns [`GgufError::TensorBlockAlignment`] if the element count is not
-    /// divisible by `ggml_type.block_elems()`.
+    /// Enforces GGML's row-quantization invariant that the inner-most dimension
+    /// (`dims[0]` / `ne0`) must be divisible by `ggml_type.block_elems()` (which
+    /// also guarantees the total element count is divisible by `block_elems`).
+    /// Returns [`GgufError::TensorBlockAlignment`] otherwise.
     pub fn byte_size(&self) -> Result<u64> {
         let elements = self.num_elements()?;
         let (block_elems, block_bytes) = self.ggml_type.block_info();
         let block_elems_u64 = block_elems as u64;
-        if elements % block_elems_u64 != 0 {
+        let ne0 = self.dims[0];
+        if !ne0.is_multiple_of(block_elems_u64) {
             return Err(GgufError::TensorBlockAlignment {
                 name: self.name.clone(),
-                elements,
+                elements: ne0,
                 block_elems,
                 ggml_type: self.ggml_type.to_string(),
             });
@@ -474,6 +477,24 @@ mod tests {
                 block_elems: 32,
                 ..
             })
+        ));
+
+        // 2D quantized tensor whose total element count (16 * 2 = 32) is divisible by 32
+        // but whose inner-most row width dims[0] = 16 is NOT divisible by block_elems (32).
+        let bad_2d_row = TensorInfo {
+            name: "bad_2d_q4".to_string(),
+            dims: vec![16, 2],
+            ggml_type: GgmlType::Q4_0,
+            offset: 0,
+        };
+        assert!(matches!(
+            bad_2d_row.byte_size(),
+            Err(GgufError::TensorBlockAlignment {
+                ref name,
+                elements: 16,
+                block_elems: 32,
+                ..
+            }) if name == "bad_2d_q4"
         ));
     }
 }

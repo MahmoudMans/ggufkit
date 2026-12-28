@@ -1225,6 +1225,10 @@ fn cli_verify_checks_alignment_block_divisibility_2d_ne0_bounds_and_overlaps() {
 
     // (b) 2D Q4_0 tensor [16, 2]: total elements = 32 (divisible by 32), but ne0 = 16 is NOT!
     let bad_2d = SyntheticGgufBuilder::new()
+        .add_kv("general.architecture", GgufValue::String("llama".into()))
+        .add_kv("llama.block_count", GgufValue::Uint32(2))
+        .add_kv("llama.embedding_length", GgufValue::Uint32(64))
+        .add_kv("llama.attention.head_count", GgufValue::Uint32(4))
         .add_tensor_raw("bad_2d_q4", vec![16, 2], GgmlType::Q4_0, vec![0u8; 18])
         .write_to_dir(dir.path(), "bad_2d_ne0.gguf");
     let out = Command::new(ggufkit_bin())
@@ -1234,12 +1238,25 @@ fn cli_verify_checks_alignment_block_divisibility_2d_ne0_bounds_and_overlaps() {
     assert!(!out.status.success());
     let j: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(j["ok"].as_bool(), Some(false));
+    assert_eq!(j["total_tensor_bytes"].as_u64(), Some(0));
     assert!(j["issues"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|i| i["kind"].as_str() == Some("invalid_elements")
-            && i["name"].as_str() == Some("bad_2d_q4")));
+        .any(|i| i["kind"].as_str() == Some("block_alignment")
+            && i["name"].as_str() == Some("bad_2d_q4")
+            && i["elements"].as_u64() == Some(16)
+            && i["block_elems"].as_u64() == Some(32)));
+    // `fit` must also reject the invalid 2D row-width quantized tensor instead of sizing it.
+    let bad_2d_fit = Command::new(ggufkit_bin())
+        .args(["fit", bad_2d.to_str().unwrap(), "--ram-gb", "16"])
+        .output()
+        .unwrap();
+    assert!(!bad_2d_fit.status.success());
+    assert!(bad_2d_fit.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&bad_2d_fit.stderr)
+        .trim()
+        .is_empty());
 
     // (c) 1D Q4_K tensor [128] (not divisible by 256) -> BlockAlignment
     let bad_q4k = SyntheticGgufBuilder::new()
