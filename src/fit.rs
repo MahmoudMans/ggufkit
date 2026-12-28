@@ -280,6 +280,34 @@ pub fn scratch_bytes(
         .map_err(|_| GgufError::BoundsOverflow("scratch bytes exceed u64::MAX".to_string()))
 }
 
+/// Computes `floor(target_ram_bytes * headroom_pct / 100.0)` using exact `u128`
+/// rational arithmetic for exact integer and hundredth percentages so binary `f64`
+/// rounding of `headroom_pct / 100.0` (e.g. `100 GiB * (29.0 / 100.0) = 29 GiB - 1 B`)
+/// never drops a byte below the exact ceiling.
+pub fn compute_safe_budget(target_ram_bytes: u64, headroom_pct: f64) -> u64 {
+    if !headroom_pct.is_finite() || headroom_pct <= 0.0 {
+        return 0;
+    }
+    if headroom_pct >= 100.0 {
+        return target_ram_bytes;
+    }
+    if headroom_pct.fract() == 0.0 {
+        return ((u128::from(target_ram_bytes) * (headroom_pct as u128)) / 100) as u64;
+    }
+    let hundredths = headroom_pct * 100.0;
+    if hundredths.fract() == 0.0 {
+        return ((u128::from(target_ram_bytes) * (hundredths as u128)) / 10_000) as u64;
+    }
+    let raw = ((target_ram_bytes as f64) * headroom_pct / 100.0).floor();
+    if !raw.is_finite() || raw <= 0.0 {
+        0
+    } else if raw >= 18_446_744_073_709_551_616.0_f64 {
+        target_ram_bytes
+    } else {
+        (raw as u64).min(target_ram_bytes)
+    }
+}
+
 /// Classifies total required memory against `safe_budget_bytes`.
 ///
 /// Uses exact `u128` rational arithmetic (`total * 100 <= budget * 85`) so exact
@@ -412,13 +440,23 @@ pub fn calculate_fit(gguf: &GgufFile, options: &FitOptions) -> Result<FitReport>
         )));
     }
 
-    if let Some(ram_gb) = options.ram_gb {
-        if !ram_gb.is_finite() || ram_gb <= 0.0 {
-            return Err(GgufError::InvalidArgument(format!(
-                "ram_gb must be a positive finite number, got {ram_gb}"
-            )));
+    let override_target_ram_bytes = match options.ram_gb {
+        Some(ram_gb) => {
+            if !ram_gb.is_finite() || ram_gb <= 0.0 {
+                return Err(GgufError::InvalidArgument(format!(
+                    "ram_gb must be a positive finite number, got {ram_gb}"
+                )));
+            }
+            let scaled = (ram_gb * BYTES_PER_GIB).round();
+            if !scaled.is_finite() || scaled >= 18_446_744_073_709_551_616.0_f64 {
+                return Err(GgufError::InvalidArgument(format!(
+                    "ram_gb ({ram_gb}) exceeds maximum representable byte capacity"
+                )));
+            }
+            Some(scaled.max(1.0) as u64)
         }
-    }
+        None => None,
+    };
 
     if let Some(bw) = options.bandwidth_gbs {
         if !bw.is_finite() || bw <= 0.0 {
@@ -435,12 +473,9 @@ pub fn calculate_fit(gguf: &GgufFile, options: &FitOptions) -> Result<FitReport>
     let host_total_ram_bytes = sys.total_memory();
     let host_available_ram_bytes = sys.available_memory();
 
-    let target_ram_bytes = match options.ram_gb {
-        Some(gb) => (gb * BYTES_PER_GIB).round().max(1.0) as u64,
-        None => host_total_ram_bytes,
-    };
+    let target_ram_bytes = override_target_ram_bytes.unwrap_or(host_total_ram_bytes);
 
-    let safe_budget_bytes = ((target_ram_bytes as f64) * (headroom_pct / 100.0)).floor() as u64;
+    let safe_budget_bytes = compute_safe_budget(target_ram_bytes, headroom_pct);
 
     let theoretical_decode_tok_s = options.bandwidth_gbs.and_then(|bw| {
         if model.weights_bytes == 0 {
@@ -703,7 +738,7 @@ mod tests {
         };
         let gguf = GgufFile::from_bytes(bytes).unwrap();
 
-        for bad_ram in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        for bad_ram in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e20, 1e300] {
             let opts = FitOptions {
                 ram_gb: Some(bad_ram),
                 ..Default::default()
@@ -841,5 +876,24 @@ mod tests {
             extract_model_memory_stats(&bad_gguf),
             Err(GgufError::InvalidMetadataType { ref key, .. }) if key == "general.architecture"
         ));
+    }
+
+    #[test]
+    fn compute_safe_budget_avoids_f64_headroom_truncation() {
+        let gib = 1024_u64 * 1024 * 1024;
+        // In IEEE 754 f64, `100 GiB * (29.0 / 100.0)` truncates to `29 GiB - 1` (likewise 57%, 58%).
+        for pct in [29_u64, 57, 58, 60, 70, 75, 80, 85, 90, 100] {
+            assert_eq!(
+                compute_safe_budget(100 * gib, pct as f64),
+                pct * gib,
+                "100 GiB @ {pct}% must equal exact {pct} GiB"
+            );
+        }
+        assert_eq!(compute_safe_budget(200, 29.0), 58);
+        assert_eq!(compute_safe_budget(200, 85.0), 170);
+        assert_eq!(compute_safe_budget(1000, 75.5), 755);
+        assert_eq!(compute_safe_budget(u64::MAX, 100.0), u64::MAX);
+        assert_eq!(compute_safe_budget(u64::MAX, 50.0), u64::MAX / 2);
+        assert!(compute_safe_budget(u64::MAX, 99.9999) > u64::MAX / 2);
     }
 }
