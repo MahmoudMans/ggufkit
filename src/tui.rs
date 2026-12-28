@@ -262,21 +262,25 @@ pub struct App {
 impl App {
     /// Builds inspector state from an opened [`GgufFile`].
     pub fn from_gguf(gguf: &GgufFile, label: Option<String>, fit_options: &FitOptions) -> Self {
-        let title = label.unwrap_or_else(|| "GGUF Inspector".to_string());
+        let title = sanitize_single_line(&label.unwrap_or_else(|| "GGUF Inspector".to_string()));
         let model_name = gguf
             .get_metadata("general.name")
             .and_then(GgufValue::as_str)
-            .map(str::to_owned);
+            .map(sanitize_single_line);
 
         let (fit_report, fit_error) = match fit::calculate_fit(gguf, fit_options) {
             Ok(report) => (Some(report), None),
-            Err(err) => (None, Some(err.to_string())),
+            Err(err) => (None, Some(sanitize_single_line(&err.to_string()))),
         };
         let architecture = gguf
             .get_metadata("general.architecture")
             .and_then(GgufValue::as_str)
-            .map(str::to_owned)
-            .or_else(|| fit_report.as_ref().map(|r| r.model.architecture.clone()))
+            .map(sanitize_single_line)
+            .or_else(|| {
+                fit_report
+                    .as_ref()
+                    .map(|r| sanitize_single_line(&r.model.architecture))
+            })
             .unwrap_or_else(|| "unknown".to_string());
 
         let (total_params, weights_bytes, quant_breakdown, host_total, host_avail) =
@@ -326,7 +330,7 @@ impl App {
                         .join(", ")
                 );
                 TensorRow {
-                    name: info.name.clone(),
+                    name: sanitize_single_line(&info.name),
                     shape,
                     dtype: info.ggml_type.name().to_string(),
                     size_bytes: info.byte_size().unwrap_or(0),
@@ -431,17 +435,24 @@ impl App {
                 }
                 Tab::Overview => {}
             },
-            KeyCode::Char(c) => match self.active_tab {
-                Tab::Metadata => {
-                    self.kv_search.push(c);
-                    self.refresh_kv_filter();
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                match self.active_tab {
+                    Tab::Metadata => {
+                        self.kv_search.push(c);
+                        self.refresh_kv_filter();
+                    }
+                    Tab::Tensors => {
+                        self.tensor_search.push(c);
+                        self.refresh_tensor_view();
+                    }
+                    Tab::Overview => {}
                 }
-                Tab::Tensors => {
-                    self.tensor_search.push(c);
-                    self.refresh_tensor_view();
-                }
-                Tab::Overview => {}
-            },
+            }
             _ => {}
         }
     }
@@ -614,7 +625,60 @@ impl App {
 pub fn parse_layer_index(name: &str) -> Option<usize> {
     let rest = name.strip_prefix("blk.")?;
     let digits = rest.split('.').next()?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     digits.parse::<usize>().ok()
+}
+
+fn is_disallowed_tui_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+fn sanitize_single_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if is_disallowed_tui_char(c) => {
+                for escaped in c.escape_default() {
+                    out.push(escaped);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn sanitize_multiline_preview(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    out.push('\n');
+                } else {
+                    out.push_str("\\r");
+                }
+            }
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            '\0' => out.push_str("\\0"),
+            c if is_disallowed_tui_char(c) => {
+                for escaped in c.escape_default() {
+                    out.push(escaped);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn summarize_tensors_fallback(gguf: &GgufFile) -> (u64, u64, Vec<QuantBreakdown>) {
@@ -622,16 +686,14 @@ fn summarize_tensors_fallback(gguf: &GgufFile) -> (u64, u64, Vec<QuantBreakdown>
 
     let mut total_params = 0u64;
     let mut weights_bytes = 0u64;
-    let mut by_type: BTreeMap<String, (usize, u64, u64)> = BTreeMap::new();
+    let mut by_type: BTreeMap<&'static str, (usize, u64, u64)> = BTreeMap::new();
 
     for info in gguf.tensors() {
         let elems = info.num_elements().unwrap_or(0);
         let bytes = info.byte_size().unwrap_or(0);
         total_params = total_params.saturating_add(elems);
         weights_bytes = weights_bytes.saturating_add(bytes);
-        let entry = by_type
-            .entry(info.ggml_type.name().to_string())
-            .or_insert((0, 0, 0));
+        let entry = by_type.entry(info.ggml_type.name()).or_insert((0, 0, 0));
         entry.0 += 1;
         entry.1 = entry.1.saturating_add(elems);
         entry.2 = entry.2.saturating_add(bytes);
@@ -641,7 +703,7 @@ fn summarize_tensors_fallback(gguf: &GgufFile) -> (u64, u64, Vec<QuantBreakdown>
         .into_iter()
         .map(
             |(ggml_type, (tensor_count, element_count, bytes))| QuantBreakdown {
-                ggml_type,
+                ggml_type: ggml_type.to_string(),
                 tensor_count,
                 element_count,
                 bytes,
@@ -660,7 +722,7 @@ fn build_kv_entry(key: &str, value: &GgufValue) -> KvEntry {
     let value_type = value.value_type().name().to_string();
     let (summary, expanded, is_expandable) = format_value_bounded(value);
     KvEntry {
-        key: key.to_string(),
+        key: sanitize_single_line(key),
         value_type,
         summary,
         expanded,
@@ -702,9 +764,14 @@ fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
 fn format_value_bounded(value: &GgufValue) -> (String, String, bool) {
     match value {
         GgufValue::String(s) => {
-            let (summary, truncated) = truncate_chars(s, SUMMARY_STRING_CHARS);
-            let (expanded, _) = truncate_chars(s, PREVIEW_STRING_CHARS);
-            (summary, expanded, truncated)
+            let (summary_raw, truncated) = truncate_chars(s, SUMMARY_STRING_CHARS);
+            let (expanded_raw, _) = truncate_chars(s, PREVIEW_STRING_CHARS);
+            let is_expandable = truncated || s.chars().any(is_disallowed_tui_char);
+            (
+                sanitize_single_line(&summary_raw),
+                sanitize_multiline_preview(&expanded_raw),
+                is_expandable,
+            )
         }
         GgufValue::Array(items) => {
             let total = items.len();
@@ -803,12 +870,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         .iter()
         .map(|t| Line::from(Span::raw(t.title())))
         .collect();
+    let title = sanitize_single_line(&app.title);
     let tabs = Tabs::new(titles)
         .select(app.active_tab.index())
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(format!(" ggufkit — {} ", app.title)),
+                .title(format!(" ggufkit — {title} ")),
         )
         .highlight_style(
             Style::default()
@@ -867,7 +935,12 @@ fn draw_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
             .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
             .split(sections[0]);
 
-        let model_name = app.model_name.as_deref().unwrap_or("<unnamed>");
+        let model_name = app
+            .model_name
+            .as_deref()
+            .map(sanitize_single_line)
+            .unwrap_or_else(|| "<unnamed>".to_string());
+        let architecture = sanitize_single_line(&app.architecture);
         let arch_line = if let Some(ref report) = app.fit_report {
             format!(
                 "Layers: {} | Embd: {} | Heads: {}/{} | HeadDim: {}",
@@ -888,8 +961,8 @@ fn draw_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Line::from(vec![
                 Span::styled("Arch:  ", Style::default().add_modifier(Modifier::BOLD)),
                 Span::raw(format!(
-                    "{} (GGUF v{}, align {})",
-                    app.architecture, app.version, app.alignment
+                    "{architecture} (GGUF v{}, align {})",
+                    app.version, app.alignment
                 )),
             ]),
             Line::from(vec![
@@ -994,10 +1067,14 @@ fn draw_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             );
+            let visible_rows = sections[2].height.saturating_sub(3) as usize;
+            let scroll = app
+                .overview_scroll
+                .min(report.matrix.len().saturating_sub(visible_rows));
             let rows: Vec<Row<'_>> = report
                 .matrix
                 .iter()
-                .skip(app.overview_scroll)
+                .skip(scroll)
                 .map(|row| {
                     let ctx_label = if row.ctx_len >= 1024 && row.ctx_len % 1024 == 0 {
                         format!("{}k", row.ctx_len / 1024)
@@ -1035,7 +1112,8 @@ fn draw_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
             let msg = app
                 .fit_error
                 .as_deref()
-                .unwrap_or("Memory fit matrix unavailable");
+                .map(sanitize_single_line)
+                .unwrap_or_else(|| "Memory fit matrix unavailable".to_string());
             let fallback = Paragraph::new(format!("Fit matrix unavailable: {msg}")).block(block);
             frame.render_widget(fallback, sections[2]);
         }
@@ -1067,12 +1145,13 @@ fn draw_metadata(frame: &mut Frame<'_>, area: Rect, app: &App) {
         } else {
             Style::default()
         };
+        let kv_search = sanitize_single_line(&app.kv_search);
         let prompt = if app.input_mode == InputMode::Search {
-            format!("/{}_", app.kv_search)
-        } else if app.kv_search.is_empty() {
+            format!("/{kv_search}_")
+        } else if kv_search.is_empty() {
             "press '/' to search keys, types, or values".to_string()
         } else {
-            format!("/{}", app.kv_search)
+            format!("/{kv_search}")
         };
         let bar = Paragraph::new(format!(
             "{prompt}   [{} / {} matches]",
@@ -1172,12 +1251,13 @@ fn draw_tensors(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .fold(0u64, u64::saturating_add);
 
     if sections[0].height > 0 {
+        let tensor_search = sanitize_single_line(&app.tensor_search);
         let search_part = if app.input_mode == InputMode::Search {
-            format!("/{}_", app.tensor_search)
-        } else if app.tensor_search.is_empty() {
+            format!("/{tensor_search}_")
+        } else if tensor_search.is_empty() {
             "/:search".to_string()
         } else {
-            format!("/{}", app.tensor_search)
+            format!("/{tensor_search}")
         };
         let style = if app.input_mode == InputMode::Search {
             Style::default()
@@ -1625,5 +1705,135 @@ mod tests {
         let no_arch_gguf = GgufFile::from_bytes(no_arch).unwrap();
         let no_arch_app = App::from_gguf(&no_arch_gguf, None, &FitOptions::default());
         assert_eq!(no_arch_app.architecture, "llama");
+    }
+
+    #[test]
+    fn sanitizes_control_ansi_and_bidi_across_helpers_and_all_tabs() {
+        let hostile = "X\x1b[31mR\x1b]0;PWN\x07\r\n\t\0\x08\x7f\u{009B}32m\u{202E}\u{2066}Z";
+        let single = sanitize_single_line(hostile);
+        assert!(!single.chars().any(is_disallowed_tui_char));
+        assert!(single.contains("\\r\\n\\t\\0"));
+        assert!(single.contains("\\u{1b}"));
+        assert!(single.contains("\\u{9b}"));
+        assert!(single.contains("\\u{202e}"));
+        assert!(single.contains("\\u{2066}"));
+
+        // Printable UTF-8 preserved without outer quotes
+        assert_eq!(sanitize_single_line("▁hello🦀"), "▁hello🦀");
+
+        let multi = sanitize_multiline_preview("A\r\nB\tC\rD\0\x1b\u{202E}");
+        assert_eq!(multi, "A\nB    C\\rD\\0\\u{1b}\\u{202e}");
+
+        // Compact array scalar string also escapes all disallowed chars
+        let compact = format_scalar_compact(&GgufValue::String(hostile.to_string()));
+        assert!(!compact.chars().any(is_disallowed_tui_char));
+
+        // Short multi-line string is marked expandable
+        let mut short_multiline_buf = Vec::new();
+        short_multiline_buf.extend_from_slice(&GGUF_MAGIC);
+        short_multiline_buf.extend_from_slice(&3u32.to_le_bytes());
+        short_multiline_buf.extend_from_slice(&1u64.to_le_bytes());
+        short_multiline_buf.extend_from_slice(&5u64.to_le_bytes());
+        let write_str_kv = |b: &mut Vec<u8>, k: &str, v: &str| {
+            write_string(b, k);
+            b.extend_from_slice(&8u32.to_le_bytes());
+            write_string(b, v);
+        };
+        write_str_kv(&mut short_multiline_buf, "general.architecture", hostile);
+        write_str_kv(&mut short_multiline_buf, "general.name", hostile);
+        write_str_kv(&mut short_multiline_buf, "short.multiline", "line1\nline2");
+        write_str_kv(&mut short_multiline_buf, hostile, hostile);
+        write_string(&mut short_multiline_buf, "arr.hostile");
+        short_multiline_buf.extend_from_slice(&9u32.to_le_bytes());
+        short_multiline_buf.extend_from_slice(&8u32.to_le_bytes());
+        short_multiline_buf.extend_from_slice(&1u64.to_le_bytes());
+        write_string(&mut short_multiline_buf, hostile);
+
+        write_string(&mut short_multiline_buf, hostile);
+        short_multiline_buf.extend_from_slice(&1u32.to_le_bytes());
+        short_multiline_buf.extend_from_slice(&32u64.to_le_bytes());
+        short_multiline_buf.extend_from_slice(&(GgmlType::F32 as u32).to_le_bytes());
+        short_multiline_buf.extend_from_slice(&0u64.to_le_bytes());
+        let start = align_up(short_multiline_buf.len(), 32).unwrap();
+        short_multiline_buf.resize(start + 256, 0);
+
+        let gguf = GgufFile::from_bytes(short_multiline_buf).unwrap();
+        let mut app = App::from_gguf(&gguf, Some(hostile.to_string()), &FitOptions::default());
+        let ml_entry = app
+            .kv_entries
+            .iter()
+            .find(|e| e.key == "short.multiline")
+            .unwrap();
+        assert!(ml_entry.is_expandable);
+        assert_eq!(ml_entry.summary, "line1\\nline2");
+        assert_eq!(ml_entry.expanded, "line1\nline2");
+
+        // Direct struct field mutation is still sanitized at render time
+        app.title = hostile.to_string();
+        app.kv_search = hostile.to_string();
+        app.tensor_search = hostile.to_string();
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 32)).unwrap();
+        for (tab_key, expand) in [('1', false), ('2', true), ('3', false)] {
+            app.handle_key(key(KeyCode::Char(tab_key)));
+            if expand {
+                app.kv_preview_expanded = true;
+            }
+            terminal.draw(|frame| draw(frame, &app)).unwrap();
+            let buf = terminal.backend().buffer();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    for ch in buf[(x, y)].symbol().chars() {
+                        assert!(
+                            !is_disallowed_tui_char(ch),
+                            "found disallowed char {ch:?} at ({x}, {y}) on tab {tab_key}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_mode_ignores_modifiers_and_control_chars_and_parse_layer_index_strict() {
+        let gguf = build_sample_gguf();
+        let mut app = App::from_gguf(&gguf, None, &FitOptions::default());
+        app.handle_key(key(KeyCode::Char('2')));
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        app.handle_key(key(KeyCode::Char('\x1b')));
+        app.handle_key(key(KeyCode::Char('\n')));
+        assert!(app.kv_search.is_empty());
+
+        app.handle_key(key(KeyCode::Char('t')));
+        assert_eq!(app.kv_search, "t");
+
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        app.handle_key(key(KeyCode::Char('\x1b')));
+        assert!(app.tensor_search.is_empty());
+
+        assert_eq!(parse_layer_index("blk.+5.weight"), None);
+        assert_eq!(parse_layer_index("blk.-1.weight"), None);
+        assert_eq!(parse_layer_index("blk..weight"), None);
+        assert_eq!(parse_layer_index("blk.100.weight"), Some(100));
+    }
+
+    #[test]
+    fn overview_scroll_clamps_to_viewport_when_matrix_fits() {
+        let gguf = build_sample_gguf();
+        let mut app = App::from_gguf(&gguf, Some("sample.gguf".into()), &FitOptions::default());
+        app.handle_key(key(KeyCode::Char('G')));
+        assert!(app.overview_scroll > 0);
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(200, 60)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("2k"));
+        assert!(text.contains("128k"));
     }
 }
