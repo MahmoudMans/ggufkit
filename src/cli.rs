@@ -277,14 +277,7 @@ pub fn execute_run(
     let mut sampler = Sampler::with_capacity(sampler_cfg, active_vocab)?;
 
     let thread_pool = match options.threads {
-        Some(num_threads) => Some(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(num_threads)
-                .build()
-                .map_err(|err| {
-                    GgufError::Inference(format!("failed to create rayon thread pool: {err}"))
-                })?,
-        ),
+        Some(num_threads) => Some(crate::ops::build_thread_pool(num_threads)?),
         None => None,
     };
 

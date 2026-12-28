@@ -3,7 +3,45 @@
 //! All operations run with zero heap allocations in the hot loop and use `f64`
 //! accumulation where numerical stability matters (`rmsnorm`, `softmax_inplace`, `rope_inplace`).
 
+use rayon::prelude::*;
+
+use crate::error::{GgufError, Result};
 use crate::quant::QuantTensorRef;
+
+/// Minimum output row count (`ne1`) before [`matvec`] parallelizes across rayon workers.
+pub const MATVEC_PAR_THRESHOLD: usize = 64;
+
+/// Builds an isolated [`rayon::ThreadPool`] with `num_threads` workers.
+///
+/// Using isolated pools allows CLI subcommands such as `run --threads N` and
+/// `bench --threads 1,4,8` to switch thread counts freely within a single process
+/// without conflicting with Rayon's one-time global pool initialization.
+pub fn build_thread_pool(num_threads: usize) -> Result<rayon::ThreadPool> {
+    if num_threads == 0 {
+        return Err(GgufError::InvalidArgument(
+            "threads must be greater than 0".to_string(),
+        ));
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads)
+        .build()
+        .map_err(|err| GgufError::Inference(format!("failed to create rayon thread pool: {err}")))
+}
+
+/// Runs `f` inside an isolated [`rayon::ThreadPool`] of size `threads`, or directly when `None`.
+pub fn with_threads<F, R>(threads: Option<usize>, f: F) -> Result<R>
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    match threads {
+        Some(n) => {
+            let pool = build_thread_pool(n)?;
+            Ok(pool.install(f))
+        }
+        None => Ok(f()),
+    }
+}
 
 /// Rotary Position Embedding (RoPE) channel-pairing convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,8 +73,20 @@ pub fn matvec(out: &mut [f32], weights: QuantTensorRef<'_>, x: &[f32]) {
         weights.ne1()
     );
 
-    for (row, dst) in out.iter_mut().enumerate() {
-        *dst = weights.vec_dot_row_checked(row, x);
+    if out.len() >= MATVEC_PAR_THRESHOLD && rayon::current_num_threads() > 1 {
+        let chunk_size = (out.len() / (rayon::current_num_threads() * 4)).clamp(1, 32);
+        out.par_chunks_mut(chunk_size)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| {
+                let row_start = chunk_idx * chunk_size;
+                for (offset, dst) in chunk.iter_mut().enumerate() {
+                    *dst = weights.vec_dot_row_checked(row_start + offset, x);
+                }
+            });
+    } else {
+        for (row, dst) in out.iter_mut().enumerate() {
+            *dst = weights.vec_dot_row_checked(row, x);
+        }
     }
 }
 
@@ -325,5 +375,72 @@ mod tests {
         assert!((f64::from(split[2]) - (1.0 * s0 + 3.0 * c0)).abs() < 1e-6);
         assert!((f64::from(split[1]) - (2.0 * c1 - 4.0 * s1)).abs() < 1e-6);
         assert!((f64::from(split[3]) - (2.0 * s1 + 4.0 * c1)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn build_thread_pool_rejects_zero_threads() {
+        assert!(matches!(
+            build_thread_pool(0),
+            Err(GgufError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn matvec_parallel_and_serial_agree_bit_identically_across_threads_and_quants() {
+        use crate::quant::{
+            quantize_row_f16, quantize_row_q4_0, quantize_row_q4_k, quantize_row_q8_0,
+        };
+
+        let make_vals = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i.wrapping_mul(37).wrapping_add(seed)) % 101) as f32 - 50.0) * 0.03)
+                .collect()
+        };
+
+        let cases = [
+            (GgmlType::F32, 32usize, 16usize),
+            (GgmlType::F32, 32, 128),
+            (GgmlType::F16, 64, 128),
+            (GgmlType::Q8_0, 64, 96),
+            (GgmlType::Q4_0, 64, 96),
+            (GgmlType::Q4_K, 256, 80),
+        ];
+
+        for (ty, ne0, ne1) in cases {
+            let weights_f32 = make_vals(ne0 * ne1, ne1 + ty as usize);
+            let x = make_vals(ne0, 999);
+            let mut raw = Vec::new();
+            for row in weights_f32.chunks_exact(ne0) {
+                match ty {
+                    GgmlType::F32 => raw.extend_from_slice(&quantize_row_f32(row)),
+                    GgmlType::F16 => raw.extend_from_slice(&quantize_row_f16(row)),
+                    GgmlType::Q8_0 => raw.extend_from_slice(&quantize_row_q8_0(row).unwrap()),
+                    GgmlType::Q4_0 => raw.extend_from_slice(&quantize_row_q4_0(row).unwrap()),
+                    GgmlType::Q4_K => raw.extend_from_slice(&quantize_row_q4_k(row).unwrap()),
+                    _ => unreachable!(),
+                }
+            }
+            let tensor = QuantTensorRef::new(&raw, ty, ne0, ne1).unwrap();
+
+            let baseline = with_threads(Some(1), || {
+                let mut out = vec![0.0_f32; ne1];
+                matvec(&mut out, tensor, &x);
+                out
+            })
+            .unwrap();
+
+            for n_threads in [2usize, 4] {
+                let par = with_threads(Some(n_threads), || {
+                    let mut out = vec![0.0_f32; ne1];
+                    matvec(&mut out, tensor, &x);
+                    out
+                })
+                .unwrap();
+                assert_eq!(
+                    par, baseline,
+                    "matvec {ty} [{ne0}x{ne1}] mismatch with threads={n_threads}"
+                );
+            }
+        }
     }
 }

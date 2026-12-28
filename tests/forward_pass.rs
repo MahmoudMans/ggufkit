@@ -1154,6 +1154,10 @@ fn hot_loop_forward_kv_reset_and_sampler_perform_zero_heap_allocations() {
     );
 
     // 6a. LlamaModel::forward + KvCache::clear/reset across all 5 quantization formats (Llama & Qwen2)
+    // Run inside a pre-built 1-thread Rayon pool so Rayon's one-time global pool bootstrap
+    // does not occur inside `measure_allocs`.
+    let single_pool = ggufkit::ops::build_thread_pool(1).unwrap();
+    let quad_pool = ggufkit::ops::build_thread_pool(4).unwrap();
     for quant in [
         GgmlType::F32,
         GgmlType::F16,
@@ -1166,17 +1170,40 @@ fn hot_loop_forward_kv_reset_and_sampler_perform_zero_heap_allocations() {
         let mut kv = model.new_kv_cache(16).unwrap();
         let mut scratch = model.new_scratch(16).unwrap();
 
-        let (allocs, ()) = measure_allocs(|| {
-            for pos in 0..8 {
-                let logits = model.forward(pos % 32, pos, &mut kv, &mut scratch).unwrap();
-                black_box(logits);
-            }
-            kv.clear();
-            kv.reset();
+        let (allocs, single_logits) = single_pool.install(|| {
+            measure_allocs(|| {
+                let mut last = [0.0_f32; 32];
+                for pos in 0..8 {
+                    let logits = model.forward(pos % 32, pos, &mut kv, &mut scratch).unwrap();
+                    black_box(logits);
+                    if pos == 7 {
+                        last.copy_from_slice(logits);
+                    }
+                }
+                kv.clear();
+                kv.reset();
+                last
+            })
         });
         assert_eq!(
             allocs, 0,
             "LlamaModel::forward ({quant}) and KvCache::clear/reset allocated {allocs} times"
+        );
+
+        let quad_logits = quad_pool.install(|| {
+            let mut last = [0.0_f32; 32];
+            for pos in 0..8 {
+                let logits = model.forward(pos % 32, pos, &mut kv, &mut scratch).unwrap();
+                if pos == 7 {
+                    last.copy_from_slice(logits);
+                }
+            }
+            kv.reset();
+            last
+        });
+        assert_eq!(
+            single_logits, quad_logits,
+            "1-thread vs 4-thread forward logits must match bit-identically ({quant})"
         );
     }
 
@@ -1186,13 +1213,15 @@ fn hot_loop_forward_kv_reset_and_sampler_perform_zero_heap_allocations() {
     let wide_model = LlamaModel::from_gguf(&wide_gguf).unwrap();
     let mut wide_kv = wide_model.new_kv_cache(16).unwrap();
     let mut wide_scratch = wide_model.new_scratch(16).unwrap();
-    let (wide_allocs, ()) = measure_allocs(|| {
-        for pos in 0..8 {
-            let logits = wide_model
-                .forward(pos % 32, pos, &mut wide_kv, &mut wide_scratch)
-                .unwrap();
-            black_box(logits);
-        }
+    let (wide_allocs, ()) = single_pool.install(|| {
+        measure_allocs(|| {
+            for pos in 0..8 {
+                let logits = wide_model
+                    .forward(pos % 32, pos, &mut wide_kv, &mut wide_scratch)
+                    .unwrap();
+                black_box(logits);
+            }
+        })
     });
     assert_eq!(
         wide_allocs, 0,
