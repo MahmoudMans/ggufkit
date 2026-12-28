@@ -275,68 +275,68 @@ impl Sampler {
             self.candidates.sort_unstable_by(cmp);
         }
 
-        // 4. Temperature-scaled softmax in f64 (subtract max before dividing by temp).
+        // 4. Temperature-scaled unnormalized softmax weights in f64 (subtract max before dividing
+        //    by temp). Keeping weights unnormalized until after Top-P avoids `1 / sum` rounding
+        //    bias at exact dyadic nucleus cutoffs and eliminates a redundant normalization pass.
         self.probs.clear();
         let max_logit = self.candidates[0].1;
-        if max_logit == f32::INFINITY {
+        let mut weight_sum = if max_logit == f32::INFINITY {
             let inf_count = self
                 .candidates
                 .iter()
                 .take_while(|(_, v)| *v == f32::INFINITY)
                 .count();
-            let p = 1.0_f64 / (inf_count as f64);
             for &(idx, _) in &self.candidates[..inf_count] {
-                self.probs.push((idx, p));
+                self.probs.push((idx, 1.0_f64));
             }
+            inf_count as f64
         } else if max_logit == f32::NEG_INFINITY {
-            let p = 1.0_f64 / (self.candidates.len() as f64);
             for &(idx, _) in &self.candidates {
-                self.probs.push((idx, p));
+                self.probs.push((idx, 1.0_f64));
             }
+            self.candidates.len() as f64
         } else {
             let max_f64 = f64::from(max_logit);
             let temp_f64 = f64::from(self.config.temp);
             for &(idx, logit) in &self.candidates {
-                let p = ((f64::from(logit) - max_f64) / temp_f64).exp();
-                if p == 0.0 {
+                let w = ((f64::from(logit) - max_f64) / temp_f64).exp();
+                if w == 0.0 {
                     // `candidates` is sorted descending, so all remaining entries also underflow
                     // (or are `-inf`) and must never enter the sampling support.
                     break;
                 }
-                self.probs.push((idx, p));
+                self.probs.push((idx, w));
             }
             // Sum smallest-to-largest to avoid absorbing long-tail probabilities into the top token.
-            let sum: f64 = self.probs.iter().rev().map(|&(_, p)| p).sum();
-            let inv_sum = 1.0_f64 / sum;
-            for (_, p) in &mut self.probs {
-                *p *= inv_sum;
-            }
-            while self.probs.len() > 1 && self.probs.last().is_some_and(|&(_, p)| p == 0.0) {
-                self.probs.pop();
-            }
-        }
+            self.probs.iter().rev().map(|&(_, w)| w).sum()
+        };
 
         // 5. Top-P nucleus filtering (always retain at least the highest-probability token).
         if self.config.top_p < 1.0 && self.probs.len() > 1 {
-            let top_p = f64::from(self.config.top_p);
+            let threshold = f64::from(self.config.top_p) * weight_sum;
             let mut cumsum = 0.0_f64;
             let mut keep = 0usize;
-            for &(_, p) in &self.probs {
-                cumsum += p;
+            for &(_, w) in &self.probs {
+                cumsum += w;
                 keep += 1;
-                if cumsum >= top_p {
+                if cumsum >= threshold {
                     break;
                 }
             }
-            self.probs.truncate(keep.max(1));
-
-            let renorm_sum: f64 = self.probs.iter().rev().map(|&(_, p)| p).sum();
-            if renorm_sum > 0.0 {
-                let inv_renorm = 1.0_f64 / renorm_sum;
-                for (_, p) in &mut self.probs {
-                    *p *= inv_renorm;
-                }
+            let keep = keep.max(1);
+            if keep < self.probs.len() {
+                self.probs.truncate(keep);
+                weight_sum = self.probs.iter().rev().map(|&(_, w)| w).sum();
             }
+        }
+
+        // Normalize retained probabilities once and strip any post-division underflows.
+        let inv_sum = 1.0_f64 / weight_sum;
+        for (_, p) in &mut self.probs {
+            *p *= inv_sum;
+        }
+        while self.probs.len() > 1 && self.probs.last().is_some_and(|&(_, p)| p == 0.0) {
+            self.probs.pop();
         }
 
         // 6. Categorical draw from ChaCha8Rng.
@@ -352,7 +352,7 @@ impl Sampler {
             }
         }
 
-        Ok(self.probs[0].0)
+        Ok(self.probs.last().map_or(0, |&(idx, _)| idx))
     }
 
     fn apply_penalty_in_work_buf(&mut self, recent_tokens: &[usize]) {
@@ -623,5 +623,51 @@ mod tests {
         .unwrap();
         assert_eq!(pen.sample(&[-f32::MAX, -1.0], &[0]).unwrap(), 1);
         assert_eq!(pen.sample(&[-f32::MAX], &[0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn top_p_exact_dyadic_cutoffs_do_not_leak_extra_tokens_on_non_power_of_two_uniforms() {
+        // On uniform logits of non-power-of-two lengths (e.g. 12, 14, 20, 24, 30, 48, 60),
+        // `1.0 / n` rounds down in IEEE 754 f64 so summing normalized `p` can fall 1 ULP
+        // short of exact dyadic `top_p` (0.25, 0.5, 0.75) and leak an extra token.
+        let cases: &[(usize, f32, usize)] = &[
+            (12, 0.5, 6),
+            (14, 0.5, 7),
+            (20, 0.5, 10),
+            (24, 0.25, 6),
+            (24, 0.75, 18),
+            (30, 0.5, 15),
+            (48, 0.5, 24),
+            (60, 0.25, 15),
+            (60, 0.5, 30),
+        ];
+
+        for &(n, top_p, expected_keep) in cases {
+            for &fill in &[0.0_f32, f32::INFINITY, f32::NEG_INFINITY] {
+                let logits = vec![fill; n];
+                let mut s = Sampler::new(SamplerConfig {
+                    temp: 1.0,
+                    top_k: 0,
+                    top_p,
+                    repeat_penalty: 1.0,
+                    repeat_last_n: 0,
+                    seed: 42,
+                })
+                .unwrap();
+                for _ in 0..64 {
+                    let tok = s.sample(&logits, &[]).unwrap();
+                    assert!(
+                        tok < expected_keep,
+                        "n={n} fill={fill} top_p={top_p}: expected support 0..{expected_keep}, got tok={tok} (probs.len()={})",
+                        s.probs.len()
+                    );
+                }
+                assert_eq!(
+                    s.probs.len(),
+                    expected_keep,
+                    "n={n} fill={fill} top_p={top_p}: expected exactly {expected_keep} retained tokens"
+                );
+            }
+        }
     }
 }
