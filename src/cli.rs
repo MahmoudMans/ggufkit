@@ -10,7 +10,9 @@ use clap::{Parser, Subcommand};
 use crate::error::{GgufError, Result};
 use crate::gguf::GgufFile;
 use crate::model::{KvCache, LlamaModel, ScratchBuffers};
-use crate::sampler::{Sampler, SamplerConfig};
+use crate::ops;
+use crate::quant::QuantTensorRef;
+use crate::sampler::{argmax_greedy, Sampler, SamplerConfig};
 use crate::tokenizer::Tokenizer;
 
 /// GGUF memory calculator, inspector, verifier, and pure-Rust inference engine.
@@ -175,6 +177,216 @@ pub struct RunStats {
     pub ctx_max: usize,
     /// Termination reason for generation.
     pub stop_reason: StopReason,
+}
+
+/// Configuration for [`execute_bench`].
+#[derive(Debug, Clone)]
+pub struct BenchOptions {
+    /// Number of decode tokens to benchmark per thread count.
+    pub tokens: usize,
+    /// Thread counts to evaluate using isolated Rayon thread pools.
+    pub threads: Vec<usize>,
+}
+
+/// Benchmark metrics captured for a single thread count.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThreadBenchResult {
+    /// Worker thread count used for this run.
+    pub threads: usize,
+    /// Completed `matvec` invocations per second on the representative weight matrix.
+    pub matvec_calls_per_sec: f64,
+    /// Effective weight-read bandwidth in decimal GB/s (`bytes_read / secs / 1e9`).
+    pub matvec_gb_s: f64,
+    /// Prompt tokens processed during timed prefill.
+    pub prefill_tokens: usize,
+    /// Tokens generated during timed autoregressive decode.
+    pub decode_tokens: usize,
+    /// Prefill throughput in tokens/sec.
+    pub prefill_tok_s: f64,
+    /// Decode throughput in tokens/sec.
+    pub decode_tok_s: f64,
+}
+
+/// Structured summary emitted by [`execute_bench`].
+#[derive(Debug, Clone)]
+pub struct BenchReport {
+    /// Human-readable model name (`general.name` or `"<unnamed>"`).
+    pub model_name: String,
+    /// Model architecture prefix (`llama` or `qwen2`).
+    pub architecture: String,
+    /// Name of the representative 2D tensor benchmarked for `matvec`.
+    pub bench_tensor: String,
+    /// Shape `[ne0, ne1]` of the benchmarked tensor.
+    pub bench_tensor_shape: [usize; 2],
+    /// Quantization format name of the benchmarked tensor.
+    pub bench_tensor_type: String,
+    /// Results ordered by the requested thread counts.
+    pub results: Vec<ThreadBenchResult>,
+}
+
+/// Executes `ggufkit bench` across each requested thread count using isolated Rayon pools.
+pub fn execute_bench(
+    gguf: &GgufFile,
+    options: &BenchOptions,
+    out: &mut impl Write,
+) -> Result<BenchReport> {
+    if options.tokens == 0 {
+        return Err(GgufError::InvalidArgument(
+            "tokens must be greater than 0".to_string(),
+        ));
+    }
+    if options.threads.is_empty() {
+        return Err(GgufError::InvalidArgument(
+            "threads list must not be empty".to_string(),
+        ));
+    }
+    if let Some(&bad) = options.threads.iter().find(|&&t| t == 0) {
+        return Err(GgufError::InvalidArgument(format!(
+            "threads must be greater than 0, got {bad}"
+        )));
+    }
+
+    let model = LlamaModel::from_gguf(gguf)?;
+    let model_name = gguf
+        .get_metadata("general.name")
+        .and_then(crate::gguf::GgufValue::as_str)
+        .unwrap_or("<unnamed>")
+        .to_string();
+    let architecture = model.config().architecture.as_str().to_string();
+
+    let (bench_tensor_name, bench_weights) = select_bench_tensor(gguf)?;
+    let ne0 = bench_weights.ne0();
+    let ne1 = bench_weights.ne1();
+    let tensor_bytes = bench_weights.data().len() as f64;
+    let bench_tensor_type = bench_weights.ggml_type().to_string();
+
+    let max_ctx = model.config().context_length;
+    let prefill_tokens = (options.tokens / 2)
+        .clamp(1, 16)
+        .min(max_ctx.saturating_sub(1).max(1));
+    let decode_tokens = options.tokens.min(max_ctx.saturating_sub(prefill_tokens));
+    let ctx_len = (prefill_tokens + decode_tokens).max(1);
+
+    let mut kv_cache = model.new_kv_cache(ctx_len)?;
+    let mut scratch = model.new_scratch(ctx_len)?;
+    let x: Vec<f32> = (0..ne0)
+        .map(|i| (((i.wrapping_mul(31)) % 97) as f32 - 48.0) * 0.01)
+        .collect();
+    let mut y = vec![0.0_f32; ne1];
+
+    let mut results = Vec::with_capacity(options.threads.len());
+    for &num_threads in &options.threads {
+        let pool = ops::build_thread_pool(num_threads)?;
+        let res = pool.install(|| -> Result<ThreadBenchResult> {
+            // Warm up matvec kernels
+            for _ in 0..2 {
+                ops::matvec(&mut y, bench_weights, &x);
+                std::hint::black_box(&y);
+            }
+
+            // Timed matvec loop: at least 16 iterations, stop after ~20 ms or 256 iterations
+            let target_duration = std::time::Duration::from_millis(20);
+            let matvec_start = Instant::now();
+            let mut iters = 0usize;
+            while iters < 256 && (iters < 16 || matvec_start.elapsed() < target_duration) {
+                ops::matvec(&mut y, bench_weights, &x);
+                std::hint::black_box(&y);
+                iters += 1;
+            }
+            let matvec_secs = matvec_start.elapsed().as_secs_f64();
+            let matvec_calls_per_sec = if matvec_secs > 0.0 {
+                (iters as f64) / matvec_secs
+            } else {
+                0.0
+            };
+            let matvec_gb_s = if matvec_secs > 0.0 {
+                (tensor_bytes * (iters as f64)) / matvec_secs / 1_000_000_000.0
+            } else {
+                0.0
+            };
+
+            // Timed prefill + autoregressive greedy decode
+            kv_cache.reset();
+            let vocab = model.config().vocab_size;
+            let prefill_start = Instant::now();
+            for pos in 0..prefill_tokens {
+                let tok = pos % vocab;
+                let _ = model.forward(tok, pos, &mut kv_cache, &mut scratch)?;
+            }
+            let prefill_secs = prefill_start.elapsed().as_secs_f64();
+            let prefill_tok_s = compute_tok_s(prefill_tokens, prefill_secs);
+
+            let decode_start = Instant::now();
+            for pos in prefill_tokens..prefill_tokens + decode_tokens {
+                let next_tok = argmax_greedy(&scratch.logits)?;
+                let _ = model.forward(next_tok, pos, &mut kv_cache, &mut scratch)?;
+            }
+            let decode_secs = decode_start.elapsed().as_secs_f64();
+            let decode_tok_s = compute_tok_s(decode_tokens, decode_secs);
+
+            Ok(ThreadBenchResult {
+                threads: num_threads,
+                matvec_calls_per_sec,
+                matvec_gb_s,
+                prefill_tokens,
+                decode_tokens,
+                prefill_tok_s,
+                decode_tok_s,
+            })
+        })?;
+        results.push(res);
+    }
+
+    writeln!(out, "Model:   {model_name} ({architecture})")?;
+    writeln!(
+        out,
+        "Matvec:  {bench_tensor_name} [{ne0}, {ne1}] {bench_tensor_type} ({:.2} KiB)",
+        tensor_bytes / 1024.0
+    )?;
+    writeln!(
+        out,
+        "Passes:  {prefill_tokens} prefill tokens | {decode_tokens} decode tokens"
+    )?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "{:<8} | {:<14} | {:<16} | {:<15}",
+        "THREADS", "MATVEC (GB/s)", "PREFILL (tok/s)", "DECODE (tok/s)"
+    )?;
+    writeln!(out, "{:-<8}-+-{:-<14}-+-{:-<16}-+-{:-<15}", "", "", "", "")?;
+    for r in &results {
+        writeln!(
+            out,
+            "{:<8} | {:<14.2} | {:<16.2} | {:<15.2}",
+            r.threads, r.matvec_gb_s, r.prefill_tok_s, r.decode_tok_s
+        )?;
+    }
+    out.flush()?;
+
+    Ok(BenchReport {
+        model_name,
+        architecture,
+        bench_tensor: bench_tensor_name,
+        bench_tensor_shape: [ne0, ne1],
+        bench_tensor_type,
+        results,
+    })
+}
+
+fn select_bench_tensor(gguf: &GgufFile) -> Result<(String, QuantTensorRef<'_>)> {
+    for name in [
+        "blk.0.ffn_gate.weight",
+        "blk.0.attn_q.weight",
+        "token_embd.weight",
+    ] {
+        if gguf.tensor_by_name(name).is_some() {
+            let tensor = QuantTensorRef::from_gguf(gguf, name)?;
+            return Ok((name.to_string(), tensor));
+        }
+    }
+    Err(GgufError::MissingTensor(
+        "no suitable 2D benchmark tensor found".to_string(),
+    ))
 }
 
 /// Executes the `tokenize` subcommand, writing token IDs, raw pieces, and decoded text to `out`.
@@ -604,6 +816,54 @@ mod tests {
                 tokens: 32,
                 threads: Some(threads),
             } if model == *"m.gguf" && threads == [1, 4, 8]
+        ));
+    }
+
+    #[test]
+    fn execute_bench_rejects_zero_tokens_and_invalid_threads() {
+        let raw = {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"GGUF");
+            b.extend_from_slice(&3u32.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b
+        };
+        let gguf = GgufFile::from_bytes(raw).unwrap();
+        let mut out = Vec::new();
+
+        assert!(matches!(
+            execute_bench(
+                &gguf,
+                &BenchOptions {
+                    tokens: 0,
+                    threads: vec![1],
+                },
+                &mut out,
+            ),
+            Err(GgufError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            execute_bench(
+                &gguf,
+                &BenchOptions {
+                    tokens: 4,
+                    threads: vec![],
+                },
+                &mut out,
+            ),
+            Err(GgufError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            execute_bench(
+                &gguf,
+                &BenchOptions {
+                    tokens: 4,
+                    threads: vec![1, 0],
+                },
+                &mut out,
+            ),
+            Err(GgufError::InvalidArgument(_))
         ));
     }
 }

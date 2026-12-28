@@ -2,7 +2,7 @@ use std::io;
 use std::process::ExitCode;
 
 use clap::Parser;
-use ggufkit::cli::{self, Cli, Commands, RunOptions};
+use ggufkit::cli::{self, BenchOptions, Cli, Commands, RunOptions};
 use ggufkit::fit::{self, FitOptions};
 use ggufkit::gguf::GgufFile;
 use ggufkit::tui;
@@ -170,7 +170,23 @@ fn run(cli: Cli) -> Result<bool> {
             let _ids = cli::execute_tokenize(&gguf, &text, no_bos, &mut stdout)?;
             Ok(true)
         }
-        Commands::Bench { .. } => Err(GgufError::NotYetImplemented("bench (Milestone 7)")),
+        Commands::Bench {
+            model,
+            tokens,
+            threads,
+        } => {
+            let resolved_threads = threads.unwrap_or_else(|| {
+                vec![std::thread::available_parallelism().map_or(1, usize::from)]
+            });
+            let gguf = GgufFile::open(&model)?;
+            let options = BenchOptions {
+                tokens,
+                threads: resolved_threads,
+            };
+            let mut stdout = io::stdout().lock();
+            let _report = cli::execute_bench(&gguf, &options, &mut stdout)?;
+            Ok(true)
+        }
     }
 }
 

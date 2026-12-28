@@ -1,16 +1,111 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use ggufkit::gguf::GgmlType;
+use ggufkit::ops::{self, RopeMode};
+use ggufkit::quant::{
+    quantize_row_f16, quantize_row_f32, quantize_row_q4_0, quantize_row_q4_k, quantize_row_q8_0,
+    QuantTensorRef,
+};
 
-fn dot_f32_placeholder(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+const NE0: usize = 1024;
+const NE1: usize = 256;
+
+fn make_data(len: usize, seed: usize) -> Vec<f32> {
+    (0..len)
+        .map(|i| (((i.wrapping_mul(37).wrapping_add(seed)) % 197) as f32 - 98.0) * 0.02)
+        .collect()
 }
 
-fn bench_placeholder(c: &mut Criterion) {
-    let a = vec![1.0_f32; 256];
-    let b = vec![0.5_f32; 256];
-    c.bench_function("f32_dot_placeholder_256", |bencher| {
-        bencher.iter(|| dot_f32_placeholder(black_box(&a), black_box(&b)));
+fn encode_matrix(ggml_type: GgmlType, values: &[f32], ne0: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for row in values.chunks_exact(ne0) {
+        let encoded = match ggml_type {
+            GgmlType::F32 => quantize_row_f32(row),
+            GgmlType::F16 => quantize_row_f16(row),
+            GgmlType::Q8_0 => quantize_row_q8_0(row).expect("valid Q8_0 row"),
+            GgmlType::Q4_0 => quantize_row_q4_0(row).expect("valid Q4_0 row"),
+            GgmlType::Q4_K => quantize_row_q4_k(row).expect("valid Q4_K row"),
+            other => panic!("unsupported benchmark format {other}"),
+        };
+        out.extend_from_slice(&encoded);
+    }
+    out
+}
+
+fn bench_matvec_kernels(c: &mut Criterion) {
+    let weights_f32 = make_data(NE0 * NE1, 13);
+    let x = make_data(NE0, 99);
+    let mut out = vec![0.0_f32; NE1];
+
+    let mut group = c.benchmark_group("matvec_1024x256");
+    for ggml_type in [
+        GgmlType::F32,
+        GgmlType::F16,
+        GgmlType::Q8_0,
+        GgmlType::Q4_0,
+        GgmlType::Q4_K,
+    ] {
+        let raw = encode_matrix(ggml_type, &weights_f32, NE0);
+        let tensor = QuantTensorRef::new(&raw, ggml_type, NE0, NE1).expect("valid tensor");
+        group.throughput(Throughput::Bytes(tensor.data().len() as u64));
+        group.bench_with_input(
+            BenchmarkId::from_parameter(ggml_type.name()),
+            &tensor,
+            |bencher, &w| {
+                bencher.iter(|| {
+                    ops::matvec(black_box(&mut out), black_box(w), black_box(&x));
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
+fn bench_core_ops(c: &mut Criterion) {
+    let x = make_data(2048, 7);
+    let w = make_data(2048, 19);
+    let mut out = vec![0.0_f32; 2048];
+    let mut logits = make_data(4096, 41);
+    let mut rope_inter = make_data(1024, 53);
+    let mut rope_split = rope_inter.clone();
+    let mut gate = make_data(4096, 61);
+    let up = make_data(4096, 67);
+
+    let mut group = c.benchmark_group("core_ops");
+    group.bench_function("rmsnorm_2048", |b| {
+        b.iter(|| ops::rmsnorm(black_box(&mut out), black_box(&x), black_box(&w), 1e-5));
     });
+    group.bench_function("softmax_4096", |b| {
+        b.iter(|| {
+            ops::softmax_inplace(black_box(&mut logits));
+        });
+    });
+    group.bench_function("rope_interleaved_1024_hd64", |b| {
+        b.iter(|| {
+            ops::rope_inplace(
+                black_box(&mut rope_inter),
+                128,
+                64,
+                10_000.0,
+                RopeMode::Interleaved,
+            );
+        });
+    });
+    group.bench_function("rope_halfsplit_1024_hd64", |b| {
+        b.iter(|| {
+            ops::rope_inplace(
+                black_box(&mut rope_split),
+                128,
+                64,
+                1_000_000.0,
+                RopeMode::HalfSplit,
+            );
+        });
+    });
+    group.bench_function("swiglu_4096", |b| {
+        b.iter(|| ops::swiglu_inplace(black_box(&mut gate), black_box(&up)));
+    });
+    group.finish();
 }
 
-criterion_group!(benches, bench_placeholder);
+criterion_group!(benches, bench_matvec_kernels, bench_core_ops);
 criterion_main!(benches);
