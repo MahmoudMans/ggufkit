@@ -368,6 +368,19 @@ pub fn vec_dot_f32(weights_row: &[u8], x: &[f32]) -> f32 {
         weights_row.len(),
         x.len() * 4
     );
+    #[cfg(target_arch = "aarch64")]
+    {
+        neon::vec_dot_f32_neon(weights_row, x)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        vec_dot_f32_scalar(weights_row, x)
+    }
+}
+
+/// Scalar reference `F32` dot product (used on non-`aarch64` targets and parity tests).
+#[cfg(any(not(target_arch = "aarch64"), test))]
+pub(crate) fn vec_dot_f32_scalar(weights_row: &[u8], x: &[f32]) -> f32 {
     let (w_elems, rem) = weights_row.as_chunks::<4>();
     debug_assert!(rem.is_empty());
     let mut sum = 0.0_f64;
@@ -455,7 +468,19 @@ pub fn vec_dot_q8_0(weights_row: &[u8], x: &[f32]) -> f32 {
         "Q8_0 weights_row byte length ({}) must equal {expected}",
         weights_row.len()
     );
+    #[cfg(target_arch = "aarch64")]
+    {
+        neon::vec_dot_q8_0_neon(weights_row, x)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        vec_dot_q8_0_scalar(weights_row, x)
+    }
+}
 
+/// Scalar reference `Q8_0` fused dot product (used on non-`aarch64` targets and parity tests).
+#[cfg(any(not(target_arch = "aarch64"), test))]
+pub(crate) fn vec_dot_q8_0_scalar(weights_row: &[u8], x: &[f32]) -> f32 {
     let (w_blocks, w_rem) = weights_row.as_chunks::<Q8_0_BLOCK_BYTES>();
     let (x_blocks, x_rem) = x.as_chunks::<QK8_0>();
     debug_assert!(w_rem.is_empty() && x_rem.is_empty());
@@ -524,7 +549,19 @@ pub fn vec_dot_q4_0(weights_row: &[u8], x: &[f32]) -> f32 {
         "Q4_0 weights_row byte length ({}) must equal {expected}",
         weights_row.len()
     );
+    #[cfg(target_arch = "aarch64")]
+    {
+        neon::vec_dot_q4_0_neon(weights_row, x)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        vec_dot_q4_0_scalar(weights_row, x)
+    }
+}
 
+/// Scalar reference `Q4_0` fused dot product (used on non-`aarch64` targets and parity tests).
+#[cfg(any(not(target_arch = "aarch64"), test))]
+pub(crate) fn vec_dot_q4_0_scalar(weights_row: &[u8], x: &[f32]) -> f32 {
     let (w_blocks, w_rem) = weights_row.as_chunks::<Q4_0_BLOCK_BYTES>();
     let (x_blocks, x_rem) = x.as_chunks::<QK4_0>();
     debug_assert!(w_rem.is_empty() && x_rem.is_empty());
@@ -691,7 +728,19 @@ pub fn vec_dot_q4_k(weights_row: &[u8], x: &[f32]) -> f32 {
         "Q4_K weights_row byte length ({}) must equal {expected}",
         weights_row.len()
     );
+    #[cfg(target_arch = "aarch64")]
+    {
+        neon::vec_dot_q4_k_neon(weights_row, x)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        vec_dot_q4_k_scalar(weights_row, x)
+    }
+}
 
+/// Scalar reference `Q4_K` fused dot product (used on non-`aarch64` targets and parity tests).
+#[cfg(any(not(target_arch = "aarch64"), test))]
+pub(crate) fn vec_dot_q4_k_scalar(weights_row: &[u8], x: &[f32]) -> f32 {
     let (w_blocks, w_rem) = weights_row.as_chunks::<Q4_K_BLOCK_BYTES>();
     let (x_blocks, x_rem) = x.as_chunks::<QK_K>();
     debug_assert!(w_rem.is_empty() && x_rem.is_empty());
@@ -724,6 +773,245 @@ pub fn vec_dot_q4_k(weights_row: &[u8], x: &[f32]) -> f32 {
         }
     }
     sum as f32
+}
+
+/// Safe-wrapped AArch64 NEON dot-product fast paths using `float64x2_t` FMA (`vfmaq_f64`)
+/// to preserve full `f64` cancellation resistance while accelerating `F32`, `Q8_0`, `Q4_0`,
+/// and `Q4_K` matrix-vector multiplies.
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use std::arch::aarch64::{
+        float64x2_t, int8x16_t, uint8x16_t, vaddvq_f64, vandq_u8, vcvt_f64_f32, vcvt_high_f64_f32,
+        vcvtq_f32_s32, vcvtq_f32_u32, vdupq_n_f64, vdupq_n_s8, vdupq_n_u8, vfmaq_f64,
+        vget_high_s16, vget_high_s8, vget_high_u16, vget_high_u8, vget_low_f32, vget_low_s16,
+        vget_low_s8, vget_low_u16, vget_low_u8, vld1q_f32, vld1q_s8, vld1q_u8, vmovl_s16, vmovl_s8,
+        vmovl_u16, vmovl_u8, vmulq_f64, vreinterpretq_f32_u8, vreinterpretq_s8_u8, vshrq_n_u8,
+        vsubq_f64, vsubq_s8,
+    };
+
+    use super::{
+        get_scale_min_k4, K_SCALE_SIZE, Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES,
+        QK4_0, QK8_0, QK_K,
+    };
+    use half::f16;
+
+    /// Widens 16 signed `i8` quants to `f64` and accumulates `q * x` into `acc`.
+    ///
+    /// # Safety
+    /// Caller must guarantee `x_ptr` is valid for reading 16 contiguous `f32` values.
+    #[inline]
+    unsafe fn fma_s8x16_with_f32(
+        mut acc: float64x2_t,
+        q: int8x16_t,
+        x_ptr: *const f32,
+    ) -> float64x2_t {
+        let lo_s16 = vmovl_s8(vget_low_s8(q));
+        let hi_s16 = vmovl_s8(vget_high_s8(q));
+
+        let g0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_s16)));
+        let x0 = vld1q_f32(x_ptr);
+        acc = vfmaq_f64(
+            acc,
+            vcvt_f64_f32(vget_low_f32(g0)),
+            vcvt_f64_f32(vget_low_f32(x0)),
+        );
+        acc = vfmaq_f64(acc, vcvt_high_f64_f32(g0), vcvt_high_f64_f32(x0));
+
+        let g1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_s16)));
+        let x1 = vld1q_f32(x_ptr.add(4));
+        acc = vfmaq_f64(
+            acc,
+            vcvt_f64_f32(vget_low_f32(g1)),
+            vcvt_f64_f32(vget_low_f32(x1)),
+        );
+        acc = vfmaq_f64(acc, vcvt_high_f64_f32(g1), vcvt_high_f64_f32(x1));
+
+        let g2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_s16)));
+        let x2 = vld1q_f32(x_ptr.add(8));
+        acc = vfmaq_f64(
+            acc,
+            vcvt_f64_f32(vget_low_f32(g2)),
+            vcvt_f64_f32(vget_low_f32(x2)),
+        );
+        acc = vfmaq_f64(acc, vcvt_high_f64_f32(g2), vcvt_high_f64_f32(x2));
+
+        let g3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_s16)));
+        let x3 = vld1q_f32(x_ptr.add(12));
+        acc = vfmaq_f64(
+            acc,
+            vcvt_f64_f32(vget_low_f32(g3)),
+            vcvt_f64_f32(vget_low_f32(x3)),
+        );
+        acc = vfmaq_f64(acc, vcvt_high_f64_f32(g3), vcvt_high_f64_f32(x3));
+
+        acc
+    }
+
+    /// Widens 16 unsigned 4-bit quants (`0..=15`) to `f64`, computes `w = d * q - m`,
+    /// and accumulates `w * x` into `acc` directly in `f64`.
+    ///
+    /// # Safety
+    /// Caller must guarantee `x_ptr` is valid for reading 16 contiguous `f32` values.
+    #[inline]
+    unsafe fn fma_u8x16_affine_with_f32(
+        mut acc: float64x2_t,
+        q: uint8x16_t,
+        d_vec: float64x2_t,
+        m_vec: float64x2_t,
+        x_ptr: *const f32,
+    ) -> float64x2_t {
+        let lo_u16 = vmovl_u8(vget_low_u8(q));
+        let hi_u16 = vmovl_u8(vget_high_u8(q));
+
+        let groups = [
+            vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo_u16))),
+            vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo_u16))),
+            vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi_u16))),
+            vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi_u16))),
+        ];
+        for (i, &gf) in groups.iter().enumerate() {
+            let xv = vld1q_f32(x_ptr.add(i * 4));
+            let w_lo = vsubq_f64(vmulq_f64(d_vec, vcvt_f64_f32(vget_low_f32(gf))), m_vec);
+            let w_hi = vsubq_f64(vmulq_f64(d_vec, vcvt_high_f64_f32(gf)), m_vec);
+            acc = vfmaq_f64(acc, w_lo, vcvt_f64_f32(vget_low_f32(xv)));
+            acc = vfmaq_f64(acc, w_hi, vcvt_high_f64_f32(xv));
+        }
+
+        acc
+    }
+
+    pub(super) fn vec_dot_f32_neon(weights_row: &[u8], x: &[f32]) -> f32 {
+        let n = x.len();
+        debug_assert_eq!(weights_row.len(), n * 4);
+        let simd_n = n & !3;
+
+        // SAFETY: `i` advances by 4 while `i < simd_n <= n`, so `w_ptr + i*4` covers 16 bytes
+        // (`weights_row.len() == n * 4`) via unaligned `vld1q_u8`, and `x_ptr + i` covers 4 `f32`s.
+        let mut sum = unsafe {
+            let mut acc = vdupq_n_f64(0.0);
+            let w_ptr = weights_row.as_ptr();
+            let x_ptr = x.as_ptr();
+            let mut i = 0usize;
+            while i < simd_n {
+                let w_f32 = vreinterpretq_f32_u8(vld1q_u8(w_ptr.add(i * 4)));
+                let x_f32 = vld1q_f32(x_ptr.add(i));
+                acc = vfmaq_f64(
+                    acc,
+                    vcvt_f64_f32(vget_low_f32(w_f32)),
+                    vcvt_f64_f32(vget_low_f32(x_f32)),
+                );
+                acc = vfmaq_f64(acc, vcvt_high_f64_f32(w_f32), vcvt_high_f64_f32(x_f32));
+                i += 4;
+            }
+            vaddvq_f64(acc)
+        };
+
+        for (bytes, &xv) in weights_row[simd_n * 4..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(x[simd_n..].iter())
+        {
+            sum += f64::from(f32::from_le_bytes(*bytes)) * f64::from(xv);
+        }
+        sum as f32
+    }
+
+    pub(super) fn vec_dot_q8_0_neon(weights_row: &[u8], x: &[f32]) -> f32 {
+        let (w_blocks, w_rem) = weights_row.as_chunks::<Q8_0_BLOCK_BYTES>();
+        let (x_blocks, x_rem) = x.as_chunks::<QK8_0>();
+        debug_assert!(w_rem.is_empty() && x_rem.is_empty());
+
+        let mut sum = 0.0_f64;
+        for (block, x_block) in w_blocks.iter().zip(x_blocks.iter()) {
+            let d = f64::from(f16::from_le_bytes([block[0], block[1]]).to_f32());
+            let qs_ptr = block[2..].as_ptr().cast::<i8>();
+            let x_ptr = x_block.as_ptr();
+            // SAFETY: `block[2..]` has exactly 32 `i8` bytes and `x_block` has exactly 32 `f32`s.
+            let block_dot = unsafe {
+                let mut acc = vdupq_n_f64(0.0);
+                let q0 = vld1q_s8(qs_ptr);
+                let q1 = vld1q_s8(qs_ptr.add(16));
+                acc = fma_s8x16_with_f32(acc, q0, x_ptr);
+                acc = fma_s8x16_with_f32(acc, q1, x_ptr.add(16));
+                vaddvq_f64(acc)
+            };
+            sum += d * block_dot;
+        }
+        sum as f32
+    }
+
+    pub(super) fn vec_dot_q4_0_neon(weights_row: &[u8], x: &[f32]) -> f32 {
+        let (w_blocks, w_rem) = weights_row.as_chunks::<Q4_0_BLOCK_BYTES>();
+        let (x_blocks, x_rem) = x.as_chunks::<QK4_0>();
+        debug_assert!(w_rem.is_empty() && x_rem.is_empty());
+
+        let mut sum = 0.0_f64;
+        // SAFETY: `block[2..]` has exactly 16 packed bytes and `x_block` has exactly 32 `f32`s.
+        unsafe {
+            let mask_0f = vdupq_n_u8(0x0F);
+            let bias_8 = vdupq_n_s8(8);
+            for (block, x_block) in w_blocks.iter().zip(x_blocks.iter()) {
+                let d = f64::from(f16::from_le_bytes([block[0], block[1]]).to_f32());
+                let raw = vld1q_u8(block[2..].as_ptr());
+                // Split-nibble layout: low nibbles -> indices 0..16, high nibbles -> indices 16..32.
+                let lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask_0f)), bias_8);
+                let hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw)), bias_8);
+                let x_ptr = x_block.as_ptr();
+                let mut acc = vdupq_n_f64(0.0);
+                acc = fma_s8x16_with_f32(acc, lo, x_ptr);
+                acc = fma_s8x16_with_f32(acc, hi, x_ptr.add(16));
+                sum += d * vaddvq_f64(acc);
+            }
+        }
+        sum as f32
+    }
+
+    pub(super) fn vec_dot_q4_k_neon(weights_row: &[u8], x: &[f32]) -> f32 {
+        let (w_blocks, w_rem) = weights_row.as_chunks::<Q4_K_BLOCK_BYTES>();
+        let (x_blocks, x_rem) = x.as_chunks::<QK_K>();
+        debug_assert!(w_rem.is_empty() && x_rem.is_empty());
+
+        let mut sum = 0.0_f64;
+        // SAFETY: Each `block` is 144 bytes (`qs` is 128 bytes = 4 chunks x 32 bytes) and
+        // each `x_block` is 256 `f32`s (`4 chunks x (32 lo + 32 hi)`).
+        unsafe {
+            let mask_0f = vdupq_n_u8(0x0F);
+            for (block, x_block) in w_blocks.iter().zip(x_blocks.iter()) {
+                let d = f64::from(f16::from_le_bytes([block[0], block[1]]).to_f32());
+                let dmin = f64::from(f16::from_le_bytes([block[2], block[3]]).to_f32());
+                let scales: &[u8; K_SCALE_SIZE] =
+                    block[4..16].try_into().expect("fixed 12-byte slice");
+                let qs = &block[16..144];
+                let mut acc = vdupq_n_f64(0.0);
+
+                for chunk in 0..4 {
+                    let (sc1, m1) = get_scale_min_k4(2 * chunk, scales);
+                    let (sc2, m2) = get_scale_min_k4(2 * chunk + 1, scales);
+                    let d1_v = vdupq_n_f64(d * f64::from(sc1));
+                    let m1_v = vdupq_n_f64(dmin * f64::from(m1));
+                    let d2_v = vdupq_n_f64(d * f64::from(sc2));
+                    let m2_v = vdupq_n_f64(dmin * f64::from(m2));
+
+                    let q_ptr = qs.as_ptr().add(chunk * 32);
+                    let x_lo_ptr = x_block.as_ptr().add(chunk * 64);
+                    let x_hi_ptr = x_lo_ptr.add(32);
+
+                    for half in 0..2 {
+                        let raw = vld1q_u8(q_ptr.add(half * 16));
+                        let lo = vandq_u8(raw, mask_0f);
+                        let hi = vshrq_n_u8::<4>(raw);
+                        acc =
+                            fma_u8x16_affine_with_f32(acc, lo, d1_v, m1_v, x_lo_ptr.add(half * 16));
+                        acc =
+                            fma_u8x16_affine_with_f32(acc, hi, d2_v, m2_v, x_hi_ptr.add(half * 16));
+                    }
+                }
+                sum += vaddvq_f64(acc);
+            }
+        }
+        sum as f32
+    }
 }
 
 /// Encodes `src` as little-endian `F32` bytes.
@@ -1188,5 +1476,120 @@ mod tests {
             quantize_row_q4_k(&[0.0; 128]),
             Err(GgufError::TensorBlockAlignment { .. })
         ));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn aarch64_neon_dot_kernels_match_scalar_across_lengths_and_edges() {
+        let make_vec = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i.wrapping_mul(53).wrapping_add(seed)) % 199) as f32 - 99.0) * 0.025)
+                .collect()
+        };
+
+        // 1. F32 across tail and multi-block lengths
+        for len in [1usize, 3, 5, 32, 37, 64, 96, 128, 256, 1024] {
+            let w = make_vec(len, 17);
+            let x = make_vec(len, 73);
+            let raw = quantize_row_f32(&w);
+            let got = neon::vec_dot_f32_neon(&raw, &x);
+            let want = vec_dot_f32_scalar(&raw, &x);
+            assert!(
+                (f64::from(got) - f64::from(want)).abs() < 1e-4,
+                "F32 NEON len={len}: got={got} want={want}"
+            );
+        }
+
+        // 2. Q8_0 and Q4_0 across 32..1024
+        for len in [32usize, 64, 96, 128, 256, 1024] {
+            let w = make_vec(len, 41 + len);
+            let x = make_vec(len, 109 + len);
+
+            let q8 = quantize_row_q8_0(&w).unwrap();
+            let got8 = neon::vec_dot_q8_0_neon(&q8, &x);
+            let want8 = vec_dot_q8_0_scalar(&q8, &x);
+            assert!(
+                (f64::from(got8) - f64::from(want8)).abs() < 1e-4,
+                "Q8_0 NEON len={len}: got={got8} want={want8}"
+            );
+
+            let q4 = quantize_row_q4_0(&w).unwrap();
+            let got4 = neon::vec_dot_q4_0_neon(&q4, &x);
+            let want4 = vec_dot_q4_0_scalar(&q4, &x);
+            assert!(
+                (f64::from(got4) - f64::from(want4)).abs() < 1e-4,
+                "Q4_0 NEON len={len}: got={got4} want={want4}"
+            );
+        }
+
+        // 3. Q4_K across 256 and 1024
+        for len in [256usize, 1024] {
+            let w = make_vec(len, 311 + len);
+            let x = make_vec(len, 503 + len);
+            let q4k = quantize_row_q4_k(&w).unwrap();
+            let got = neon::vec_dot_q4_k_neon(&q4k, &x);
+            let want = vec_dot_q4_k_scalar(&q4k, &x);
+            assert!(
+                (f64::from(got) - f64::from(want)).abs() < 1e-4,
+                "Q4_K NEON len={len}: got={got} want={want}"
+            );
+        }
+
+        // 4. Edge cases: negative scale, subnormal f16 scale, i8::MIN, zero block, cancellation
+        let mut q8_edge = [0u8; Q8_0_BLOCK_BYTES];
+        q8_edge[0..2].copy_from_slice(&f16::from_f32(-0.25).to_le_bytes());
+        for i in 0..32 {
+            q8_edge[2 + i] = if i == 0 {
+                i8::MIN as u8
+            } else {
+                (i as i8 - 16) as u8
+            };
+        }
+        let x32 = make_vec(32, 9001);
+        assert!(
+            (f64::from(neon::vec_dot_q8_0_neon(&q8_edge, &x32))
+                - f64::from(vec_dot_q8_0_scalar(&q8_edge, &x32)))
+            .abs()
+                < 1e-4
+        );
+
+        let mut q4_sub = [0u8; Q4_0_BLOCK_BYTES];
+        q4_sub[0..2].copy_from_slice(&f16::from_bits(1).to_le_bytes());
+        for i in 0..16 {
+            q4_sub[2 + i] = (i as u8) | (((15 - i) as u8) << 4);
+        }
+        assert!(
+            (f64::from(neon::vec_dot_q4_0_neon(&q4_sub, &x32))
+                - f64::from(vec_dot_q4_0_scalar(&q4_sub, &x32)))
+            .abs()
+                < 1e-4
+        );
+
+        // Intra-block cancellation in F32 & Q4_0 NEON
+        let mut x_cancel = [0.1_f32; 32];
+        x_cancel[0] = 1e6;
+        x_cancel[31] = -1e6;
+        let f32_ones = quantize_row_f32(&[1.0_f32; 32]);
+        assert!((f64::from(neon::vec_dot_f32_neon(&f32_ones, &x_cancel)) - 3.0).abs() < 1e-4);
+        let q4_ones = quantize_row_q4_0(&[1.0_f32; 32]).unwrap();
+        assert!(
+            (f64::from(neon::vec_dot_q4_0_neon(&q4_ones, &x_cancel))
+                - f64::from(vec_dot_q4_0_scalar(&q4_ones, &x_cancel)))
+            .abs()
+                < 1e-4
+        );
+
+        // Q4_K zero-weight cancellation under large activation
+        let mut quants = [0u8; QK_K];
+        quants.fill(4);
+        let q4k_zero = encode_q4_k_block(
+            f16::from_f32(0.5),
+            f16::from_f32(1.0),
+            &[20; 8],
+            &[40; 8],
+            &quants,
+        );
+        let x256 = [1e6_f32; QK_K];
+        assert!(neon::vec_dot_q4_k_neon(&q4k_zero, &x256).abs() < 1e-4);
     }
 }
