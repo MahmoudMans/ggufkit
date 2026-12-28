@@ -368,18 +368,18 @@ pub fn vec_dot_f32(weights_row: &[u8], x: &[f32]) -> f32 {
         weights_row.len(),
         x.len() * 4
     );
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         neon::vec_dot_f32_neon(weights_row, x)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
         vec_dot_f32_scalar(weights_row, x)
     }
 }
 
-/// Scalar reference `F32` dot product (used on non-`aarch64` targets and parity tests).
-#[cfg(any(not(target_arch = "aarch64"), test))]
+/// Scalar reference `F32` dot product (used on non-little-endian-`aarch64` targets and parity tests).
+#[cfg(any(not(all(target_arch = "aarch64", target_endian = "little")), test))]
 pub(crate) fn vec_dot_f32_scalar(weights_row: &[u8], x: &[f32]) -> f32 {
     let (w_elems, rem) = weights_row.as_chunks::<4>();
     debug_assert!(rem.is_empty());
@@ -880,6 +880,7 @@ mod neon {
         acc
     }
 
+    #[cfg(target_endian = "little")]
     pub(super) fn vec_dot_f32_neon(weights_row: &[u8], x: &[f32]) -> f32 {
         let n = x.len();
         debug_assert_eq!(weights_row.len(), n * 4);
@@ -1046,13 +1047,13 @@ fn ensure_all_finite(src: &[f32], ggml_type: GgmlType) -> Result<()> {
     Ok(())
 }
 
-fn scale_to_f16_k4(max_val: f64) -> f16 {
+fn scale_to_f16_k4(max_val: f64, span_factor: f64) -> f16 {
     if max_val <= 0.0 {
         return f16::ZERO;
     }
     let scaled = (max_val / 63.0).min(F16_MAX_F64) as f32;
     let d = f16::from_f32(scaled);
-    if d == f16::ZERO && max_val >= 0.5 * F16_MIN_SUBNORMAL_F64 {
+    if d.to_f32() == 0.0 && max_val * span_factor >= 0.5 * F16_MIN_SUBNORMAL_F64 {
         f16::from_bits(1)
     } else {
         d
@@ -1061,8 +1062,9 @@ fn scale_to_f16_k4(max_val: f64) -> f16 {
 
 /// Quantizes `src` into GGML `Q8_0` blocks (`32` elements / `34` bytes per block).
 ///
-/// Rejects non-finite inputs and saturates block scales to finite `f16::MAX` rather
-/// than overflowing `d` to infinity.
+/// Rejects non-finite inputs, saturates block scales to finite `f16::MAX` rather
+/// than overflowing `d` to infinity, and falls back to `f16` min positive subnormal
+/// when small non-zero blocks would otherwise underflow `amax / 127.0` to zero.
 pub fn quantize_row_q8_0(src: &[f32]) -> Result<Vec<u8>> {
     if !src.len().is_multiple_of(QK8_0) {
         return Err(GgufError::TensorBlockAlignment {
@@ -1080,7 +1082,10 @@ pub fn quantize_row_q8_0(src: &[f32]) -> Result<Vec<u8>> {
         let amax = block
             .iter()
             .fold(0.0_f64, |m, &v| m.max(f64::from(v).abs()));
-        let d_f16 = f16::from_f32((amax / 127.0).min(F16_MAX_F64) as f32);
+        let mut d_f16 = f16::from_f32((amax / 127.0).min(F16_MAX_F64) as f32);
+        if d_f16.to_f32() == 0.0 && amax >= 0.5 * F16_MIN_SUBNORMAL_F64 {
+            d_f16 = f16::from_bits(1);
+        }
         let d = f64::from(d_f16.to_f32());
         let inv_d = if d == 0.0 { 0.0 } else { 1.0 / d };
         out.extend_from_slice(&d_f16.to_le_bytes());
@@ -1095,8 +1100,9 @@ pub fn quantize_row_q8_0(src: &[f32]) -> Result<Vec<u8>> {
 /// Quantizes `src` into GGML `Q4_0` blocks (`32` elements / `18` bytes per block)
 /// using GGML split-nibble layout (`0..16` low nibbles, `16..32` high nibbles).
 ///
-/// Rejects non-finite inputs and saturates block scales to finite `[-f16::MAX, f16::MAX]`
-/// rather than overflowing `d` to infinity.
+/// Rejects non-finite inputs, saturates block scales to finite `[-f16::MAX, f16::MAX]`
+/// rather than overflowing `d` to infinity, and falls back to signed `f16` min subnormal
+/// when small non-zero blocks would otherwise underflow `max_signed / -8.0` to zero.
 pub fn quantize_row_q4_0(src: &[f32]) -> Result<Vec<u8>> {
     if !src.len().is_multiple_of(QK4_0) {
         return Err(GgufError::TensorBlockAlignment {
@@ -1121,7 +1127,14 @@ pub fn quantize_row_q4_0(src: &[f32]) -> Result<Vec<u8>> {
                 max_signed = vf;
             }
         }
-        let d_f16 = f16::from_f32((max_signed / -8.0).clamp(-F16_MAX_F64, F16_MAX_F64) as f32);
+        let mut d_f16 = f16::from_f32((max_signed / -8.0).clamp(-F16_MAX_F64, F16_MAX_F64) as f32);
+        if d_f16.to_f32() == 0.0 && amax >= 0.5 * F16_MIN_SUBNORMAL_F64 {
+            d_f16 = if max_signed > 0.0 {
+                f16::from_bits(0x8001)
+            } else {
+                f16::from_bits(0x0001)
+            };
+        }
         let d = f64::from(d_f16.to_f32());
         let inv_d = if d == 0.0 { 0.0 } else { 1.0 / d };
         out.extend_from_slice(&d_f16.to_le_bytes());
@@ -1139,8 +1152,8 @@ pub fn quantize_row_q4_0(src: &[f32]) -> Result<Vec<u8>> {
 /// Quantizes `src` into GGML `Q4_K` super-blocks (`256` elements / `144` bytes per super-block).
 ///
 /// Rejects non-finite inputs, computes sub-block spans in `f64`, saturates super-block
-/// scales to finite `f16::MAX`, and falls back to `f16` min positive subnormal when
-/// small non-zero sub-blocks would otherwise underflow `max / 63.0` to zero.
+/// scales to finite `f16::MAX`, and falls back to `f16` min positive subnormal / `sc_q = 1`
+/// when small non-zero sub-blocks would otherwise underflow to zero.
 pub fn quantize_row_q4_k(src: &[f32]) -> Result<Vec<u8>> {
     if !src.len().is_multiple_of(QK_K) {
         return Err(GgufError::TensorBlockAlignment {
@@ -1187,8 +1200,8 @@ pub fn quantize_row_q4_k(src: &[f32]) -> Result<Vec<u8>> {
             }
         }
 
-        let d_f16 = scale_to_f16_k4(max_scale);
-        let dmin_f16 = scale_to_f16_k4(max_min);
+        let d_f16 = scale_to_f16_k4(max_scale, 15.0);
+        let dmin_f16 = scale_to_f16_k4(max_min, 1.0);
         let d = f64::from(d_f16.to_f32());
         let dmin = f64::from(dmin_f16.to_f32());
 
@@ -1198,7 +1211,12 @@ pub fn quantize_row_q4_k(src: &[f32]) -> Result<Vec<u8>> {
             sc_q[j] = if d == 0.0 {
                 0
             } else {
-                (sub_scales[j] / d).round().clamp(0.0, 63.0) as u8
+                let rounded = (sub_scales[j] / d).round().clamp(0.0, 63.0) as u8;
+                if rounded == 0 && sub_scales[j] * 15.0 >= 0.5 * d {
+                    1
+                } else {
+                    rounded
+                }
             };
             mn_q[j] = if dmin == 0.0 {
                 0
@@ -1321,6 +1339,29 @@ mod tests {
         let mut out4 = [1.0_f32; 32];
         dequantize_row_q4_0(&q4, &mut out4);
         assert!(out4.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn quantize_preserves_subnormal_scale_blocks_across_q8_0_q4_0_and_q4_k() {
+        let q8 = quantize_row_q8_0(&[1e-6_f32; QK8_0]).unwrap();
+        let mut out8 = [0.0_f32; QK8_0];
+        dequantize_row_q8_0(&q8, &mut out8);
+        assert!(out8.iter().all(|&v| (v - 1e-6).abs() < 4e-8));
+
+        let q4_pos = quantize_row_q4_0(&[2e-7_f32; QK4_0]).unwrap();
+        let mut out4_pos = [0.0_f32; QK4_0];
+        dequantize_row_q4_0(&q4_pos, &mut out4_pos);
+        assert!(out4_pos.iter().all(|&v| v > 0.0 && (v - 2e-7).abs() < 4e-8));
+
+        let q4_neg = quantize_row_q4_0(&[-2e-7_f32; QK4_0]).unwrap();
+        let mut out4_neg = [0.0_f32; QK4_0];
+        dequantize_row_q4_0(&q4_neg, &mut out4_neg);
+        assert!(out4_neg.iter().all(|&v| v < 0.0 && (v + 2e-7).abs() < 4e-8));
+
+        let q4k = quantize_row_q4_k(&[4e-7_f32; QK_K]).unwrap();
+        let mut out4k = [0.0_f32; QK_K];
+        dequantize_row_q4_k(&q4k, &mut out4k);
+        assert!(out4k.iter().all(|&v| v > 0.0 && (v - 4e-7).abs() < 4e-8));
     }
 
     #[test]
@@ -1478,7 +1519,7 @@ mod tests {
         ));
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[test]
     fn aarch64_neon_dot_kernels_match_scalar_across_lengths_and_edges() {
         let make_vec = |len: usize, seed: usize| -> Vec<f32> {
