@@ -171,6 +171,19 @@ fn oracle_dot_f64(w: &[f64], x: &[f32]) -> f64 {
         .sum()
 }
 
+/// Relative + L1 backward-error tolerance for an `f64`-accumulated dot product rounded to `f32`.
+///
+/// Unlike `1e-5 * want.abs().max(1.0)`, this never masks errors on subnormal `f16` scales
+/// (`~1e-6`), and enforces exact `0.0` when all element products are zero (`l1 == 0.0`).
+fn dot_tolerance(oracle_w: &[f64], x: &[f32], want: f64) -> f64 {
+    let l1: f64 = oracle_w
+        .iter()
+        .zip(x.iter())
+        .map(|(&w, &v)| (w * f64::from(v)).abs())
+        .sum();
+    1e-5_f64 * want.abs() + 1e-12_f64 * l1
+}
+
 fn oracle_rmsnorm_f64(x: &[f32], w: &[f32], eps: f32) -> Vec<f64> {
     assert_eq!(x.len(), w.len());
     let ss: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
@@ -365,20 +378,35 @@ fn oracle_forward_f64(gguf: &GgufFile, tokens: &[usize], striped_gqa: bool) -> V
         .collect()
 }
 
-fn build_gqa_test_model(
-    arch: &str,
+#[derive(Clone, Copy)]
+struct GqaTestSpec {
+    arch: &'static str,
     n_heads: u32,
     n_kv_heads: u32,
     head_dim: u64,
     with_bias: bool,
     quant: GgmlType,
-) -> GgufFile {
+    check_striped_divergence: bool,
+    n_embd: u64,
+    tied_output: bool,
+}
+
+fn build_gqa_test_model(spec: GqaTestSpec) -> GgufFile {
+    let GqaTestSpec {
+        arch,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        with_bias,
+        quant,
+        n_embd,
+        tied_output,
+        ..
+    } = spec;
     let n_layers: u32 = 2;
     let q_dim = u64::from(n_heads) * head_dim;
     let kv_dim = u64::from(n_kv_heads) * head_dim;
-    // Keep n_embd a multiple of 32 so Q4_0/Q8_0 models work seamlessly too.
-    let n_embd: u64 = 64;
-    let ffn_dim: u64 = 128;
+    let ffn_dim: u64 = n_embd.max(128);
     let vocab_size: u64 = 24;
 
     let mut b = SyntheticGgufBuilder::new()
@@ -433,7 +461,6 @@ fn build_gqa_test_model(
 
     let embd = next_w(&mut seed, (n_embd * vocab_size) as usize, 0.15);
     let out_norm = next_norm(&mut seed, n_embd as usize);
-    let out_w = next_w(&mut seed, (n_embd * vocab_size) as usize, 0.12);
     b = b
         .add_tensor_raw(
             "token_embd.weight",
@@ -446,13 +473,16 @@ fn build_gqa_test_model(
             vec![n_embd],
             GgmlType::F32,
             encode_f32(&out_norm),
-        )
-        .add_tensor_raw(
+        );
+    if !tied_output {
+        let out_w = next_w(&mut seed, (n_embd * vocab_size) as usize, 0.12);
+        b = b.add_tensor_raw(
             "output.weight",
             vec![n_embd, vocab_size],
             quant,
             encode_tensor(&out_w, quant),
         );
+    }
 
     for layer in 0..n_layers {
         let p = format!("blk.{layer}");
@@ -645,13 +675,13 @@ fn q4_0_bit_exact_split_nibble_extremes_negative_zero_and_subnormal_scales() {
             );
         }
 
-        // Dense 512-element dot product vs clean-room f64 oracle.
+        // Dense 512-element dot product vs clean-room f64 oracle (strict relative + L1 tolerance).
         let got_dot = vec_dot_q4_0(&raw, &x512);
         let want_dot = oracle_dot_f64(&oracle, &x512);
-        let tol = 1e-5_f64 * want_dot.abs().max(1.0);
+        let tol = dot_tolerance(&oracle, &x512, want_dot);
         assert!(
             (f64::from(got_dot) - want_dot).abs() <= tol,
-            "Q4_0 dense dot mismatch at scale=0x{d_bits:04X}: got={got_dot}, want={want_dot}"
+            "Q4_0 dense dot mismatch at scale=0x{d_bits:04X}: got={got_dot:e}, want={want_dot:e}, tol={tol:e}"
         );
     }
 
@@ -718,15 +748,18 @@ fn q4_k_bit_exact_llamacpp_reference_all_8_sub_blocks_scales_mins_and_vec_dot() 
         ),
     ];
 
-    let d_dmin_pairs: [(u16, u16); 9] = [
+    let d_dmin_pairs: [(u16, u16); 12] = [
         (0x3C00, 0x3800), // (+1.0, +0.5)
         (0x3000, 0x2C00), // (+0.125, +0.0625)
         (0xB400, 0xBC00), // (-0.25, -1.0)
+        (0xB400, 0x3800), // (-0.25, +0.5)
         (0x3400, 0xB800), // (+0.25, -0.5)
         (0x0000, 0x3C00), // (0.0, +1.0)
         (0x3C00, 0x0000), // (+1.0, 0.0)
         (0x0000, 0x8000), // (+0.0, -0.0)
         (0x0001, 0x8001), // (+2^-24 subnormal, -2^-24 subnormal)
+        (0x7BFF, 0x0001), // (+65504.0, +2^-24 asymmetric extreme)
+        (0x0001, 0x7BFF), // (+2^-24, +65504.0 asymmetric extreme)
         (0x7BFF, 0x7BFF), // (+65504.0, +65504.0)
     ];
 
@@ -764,13 +797,13 @@ fn q4_k_bit_exact_llamacpp_reference_all_8_sub_blocks_scales_mins_and_vec_dot() 
                 );
             }
 
-            // Dense fused vec_dot_q4_k parity with clean-room dequantize_to_f64.
+            // Dense fused vec_dot_q4_k parity with clean-room dequantize_to_f64 (strict relative + L1 tol).
             let fused = vec_dot_q4_k(&block, &x256);
             let want = oracle_dot_f64(&oracle, &x256);
-            let tol = 1e-5_f64 * want.abs().max(1.0);
+            let tol = dot_tolerance(&oracle, &x256, want);
             assert!(
                 (f64::from(fused) - want).abs() <= tol,
-                "Q4_K vec_dot mismatch d=0x{d_bits:04X} dmin=0x{dmin_bits:04X}: got={fused}, want={want}"
+                "Q4_K vec_dot mismatch d=0x{d_bits:04X} dmin=0x{dmin_bits:04X}: got={fused:e}, want={want:e}, tol={tol:e}"
             );
         }
     }
@@ -854,6 +887,41 @@ fn q4_k_bit_exact_llamacpp_reference_all_8_sub_blocks_scales_mins_and_vec_dot() 
         (f64::from(got_cancel) - expected_cancel).abs() < 1e-4,
         "Q4_K multi-block cancellation failed: got={got_cancel}, want={expected_cancel}"
     );
+
+    // 6. Multi-superblock arbitrary-scale Q4_K (512, 768, 1024 elems) mixing signed/subnormal/normal blocks.
+    for n_blocks in [2usize, 3, 4] {
+        let len = n_blocks * QK_K;
+        let mut raw = Vec::with_capacity(n_blocks * Q4_K_BLOCK_BYTES);
+        for b in 0..n_blocks {
+            let (d_bits, dmin_bits) = d_dmin_pairs[(b * 3 + 1) % d_dmin_pairs.len()];
+            let (sc, m) = scale_patterns[(b + 2) % scale_patterns.len()];
+            let mut blk_q = [0u8; QK_K];
+            for (idx, q) in blk_q.iter_mut().enumerate() {
+                *q = ((idx * 11 + b * 5 + 1) % 16) as u8;
+            }
+            raw.extend_from_slice(&encode_q4_k_block(
+                f16::from_bits(d_bits),
+                f16::from_bits(dmin_bits),
+                &sc,
+                &m,
+                &blk_q,
+            ));
+        }
+        let x = deterministic_weights(len, 0x4400 + len as u64, 1.25);
+        let mut deq = vec![0.0_f32; len];
+        dequantize_row_q4_k(&raw, &mut deq);
+        let oracle = oracle_dequantize_q4_k_f64(&raw, len);
+        for i in 0..len {
+            assert_eq!(deq[i], oracle[i] as f32);
+        }
+        let got = vec_dot_q4_k(&raw, &x);
+        let want = oracle_dot_f64(&oracle, &x);
+        let tol = dot_tolerance(&oracle, &x, want);
+        assert!(
+            (f64::from(got) - want).abs() <= tol,
+            "Q4_K multi-block len={len}: got={got:e}, want={want:e}, tol={tol:e}"
+        );
+    }
 }
 
 #[test]
@@ -910,10 +978,10 @@ fn quant_f32_f16_q8_0_q4_0_q4_k_and_neon_parity_across_varied_lengths() {
         }
         let got = vec_dot_q8_0(&blk, &x32);
         let want = oracle_dot_f64(&oracle, &x32);
-        let tol = 1e-5_f64 * want.abs().max(1.0);
+        let tol = dot_tolerance(&oracle, &x32, want);
         assert!(
             (f64::from(got) - want).abs() <= tol,
-            "Q8_0 vec_dot mismatch d=0x{d_bits:04X}: got={got}, want={want}"
+            "Q8_0 vec_dot mismatch d=0x{d_bits:04X}: got={got:e}, want={want:e}, tol={tol:e}"
         );
     }
 
@@ -983,10 +1051,10 @@ fn quant_f32_f16_q8_0_q4_0_q4_k_and_neon_parity_across_varied_lengths() {
                 }
 
                 let got_dot = vec_dot(ty, slice, &x).unwrap();
-                let tol = 1e-5_f64 * want_dot.abs().max(1.0);
+                let tol = dot_tolerance(&oracle_w, &x, want_dot);
                 assert!(
                     (f64::from(got_dot) - want_dot).abs() <= tol,
-                    "{ty} len={len} misalign={misalign}: got={got_dot}, want={want_dot}"
+                    "{ty} len={len} misalign={misalign}: got={got_dot:e}, want={want_dot:e}, tol={tol:e}"
                 );
             }
         }
@@ -1041,10 +1109,10 @@ fn quant_f32_f16_q8_0_q4_0_q4_k_and_neon_parity_across_varied_lengths() {
         for (r, &got) in serial.iter().enumerate() {
             let oracle_row = oracle_dequantize_to_f64(ty, tensor.row_data(r).unwrap(), ne0);
             let want = oracle_dot_f64(&oracle_row, &x);
-            let tol = 1e-4_f64 * want.abs().max(1.0);
+            let tol = dot_tolerance(&oracle_row, &x, want);
             assert!(
                 (f64::from(got) - want).abs() <= tol,
-                "matvec {ty} row {r}: got={got}, want={want}"
+                "matvec {ty} row {r}: got={got:e}, want={want:e}, tol={tol:e}"
             );
         }
     }
@@ -1141,24 +1209,126 @@ fn rope_interleaved_and_halfsplit_exact_f64_sin_cos_audit() {
 #[test]
 fn gqa_attention_all_ratios_1_2_4_8_and_causal_masking_across_kv_reuse_and_reset() {
     // Ratios 1:1, 2:1, 4:1, 8:1 (both 8:1 MQA and 16:2 GQA) across Llama & Qwen2,
-    // including head_dim=80 (> 64 multi-strip attention accumulation).
-    let configs: &[(&str, u32, u32, u64, bool, GgmlType, bool)] = &[
-        ("llama", 8, 8, 8, false, GgmlType::F32, false), // 1:1 MHA
-        ("llama", 8, 4, 8, false, GgmlType::F32, true),  // 2:1 GQA
-        ("qwen2", 8, 2, 8, true, GgmlType::F32, true),   // 4:1 GQA + QKV bias + HalfSplit
-        ("llama", 8, 1, 8, false, GgmlType::F32, false), // 8:1 MQA
-        ("qwen2", 16, 2, 8, true, GgmlType::Q8_0, true), // 8:1 GQA (2 KV heads) + Q8_0
-        ("llama", 4, 1, 80, false, GgmlType::F32, false), // 4:1 GQA + multi-strip head_dim=80
+    // covering F32, Q8_0, Q4_0, and Q4_K super-blocks, tied & untied output weights,
+    // QKV biases, and multi-strip attention accumulation (head_dim=80 and head_dim=130).
+    let configs: &[GqaTestSpec] = &[
+        GqaTestSpec {
+            arch: "llama",
+            n_heads: 8,
+            n_kv_heads: 8,
+            head_dim: 8,
+            with_bias: false,
+            quant: GgmlType::F32,
+            check_striped_divergence: false,
+            n_embd: 64,
+            tied_output: false,
+        }, // 1:1 MHA
+        GqaTestSpec {
+            arch: "llama",
+            n_heads: 8,
+            n_kv_heads: 4,
+            head_dim: 8,
+            with_bias: false,
+            quant: GgmlType::F32,
+            check_striped_divergence: true,
+            n_embd: 64,
+            tied_output: false,
+        }, // 2:1 GQA
+        GqaTestSpec {
+            arch: "llama",
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 16,
+            with_bias: false,
+            quant: GgmlType::Q4_0,
+            check_striped_divergence: true,
+            n_embd: 64,
+            tied_output: true,
+        }, // 2:1 GQA + Q4_0 + tied output
+        GqaTestSpec {
+            arch: "qwen2",
+            n_heads: 8,
+            n_kv_heads: 2,
+            head_dim: 8,
+            with_bias: true,
+            quant: GgmlType::F32,
+            check_striped_divergence: true,
+            n_embd: 64,
+            tied_output: false,
+        }, // 4:1 GQA + QKV bias + HalfSplit
+        GqaTestSpec {
+            arch: "qwen2",
+            n_heads: 8,
+            n_kv_heads: 2,
+            head_dim: 32,
+            with_bias: true,
+            quant: GgmlType::Q4_K,
+            check_striped_divergence: true,
+            n_embd: 256,
+            tied_output: true,
+        }, // 4:1 GQA + Q4_K + QKV bias + tied
+        GqaTestSpec {
+            arch: "llama",
+            n_heads: 8,
+            n_kv_heads: 1,
+            head_dim: 8,
+            with_bias: false,
+            quant: GgmlType::F32,
+            check_striped_divergence: false,
+            n_embd: 64,
+            tied_output: false,
+        }, // 8:1 MQA
+        GqaTestSpec {
+            arch: "qwen2",
+            n_heads: 16,
+            n_kv_heads: 2,
+            head_dim: 8,
+            with_bias: true,
+            quant: GgmlType::Q8_0,
+            check_striped_divergence: true,
+            n_embd: 64,
+            tied_output: false,
+        }, // 8:1 GQA (2 KV heads) + Q8_0
+        GqaTestSpec {
+            arch: "llama",
+            n_heads: 4,
+            n_kv_heads: 1,
+            head_dim: 80,
+            with_bias: false,
+            quant: GgmlType::F32,
+            check_striped_divergence: false,
+            n_embd: 64,
+            tied_output: false,
+        }, // 4:1 GQA + 2-strip head_dim=80
+        GqaTestSpec {
+            arch: "llama",
+            n_heads: 4,
+            n_kv_heads: 1,
+            head_dim: 130,
+            with_bias: false,
+            quant: GgmlType::F32,
+            check_striped_divergence: false,
+            n_embd: 64,
+            tied_output: false,
+        }, // 4:1 GQA + 3-strip head_dim=130
     ];
 
     let seq_a = [0usize, 3, 7, 12, 19, 2, 15, 8, 21, 5, 11, 4];
     let seq_b = [9usize, 1, 18, 6, 14, 23];
 
-    for &(arch, n_heads, n_kv_heads, head_dim, with_bias, quant, check_striped_divergence) in
-        configs
-    {
-        let gguf = build_gqa_test_model(arch, n_heads, n_kv_heads, head_dim, with_bias, quant);
+    for &spec in configs {
+        let GqaTestSpec {
+            arch,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            check_striped_divergence,
+            tied_output,
+            ..
+        } = spec;
+        let gguf = build_gqa_test_model(spec);
         let model = LlamaModel::from_gguf(&gguf).unwrap();
+        assert_eq!(model.has_tied_output(), tied_output);
         assert_eq!(
             model.config().kv_group_size(),
             (n_heads / n_kv_heads) as usize
@@ -1461,6 +1631,40 @@ fn rmsnorm_softmax_swiglu_and_sampler_extreme_numerical_audit() {
                 tok <= max_allowed_idx,
                 "top_p={top_p} on uniform4 emitted tok={tok} > {max_allowed_idx}"
             );
+        }
+    }
+
+    // Regression audit: exact dyadic top_p cutoffs on non-power-of-two uniform distributions
+    // (where 1/n rounds down in f64) must NEVER leak an extra token across finite, +inf, or -inf logits.
+    for &(n, top_p, expected_keep) in &[
+        (12usize, 0.5_f32, 6usize),
+        (14, 0.5, 7),
+        (20, 0.5, 10),
+        (24, 0.25, 6),
+        (24, 0.75, 18),
+        (30, 0.5, 15),
+        (48, 0.5, 24),
+        (60, 0.25, 15),
+        (60, 0.5, 30),
+    ] {
+        for &fill in &[0.0_f32, f32::INFINITY, f32::NEG_INFINITY] {
+            let uniform = vec![fill; n];
+            let mut s = Sampler::new(SamplerConfig {
+                temp: 1.0,
+                top_k: 0,
+                top_p,
+                repeat_penalty: 1.0,
+                repeat_last_n: 0,
+                seed: 202_603,
+            })
+            .unwrap();
+            for _ in 0..128 {
+                let tok = s.sample(&uniform, &[]).unwrap();
+                assert!(
+                    tok < expected_keep,
+                    "top_p={top_p} on uniform[{n}] (fill={fill}) leaked tok={tok} >= {expected_keep}"
+                );
+            }
         }
     }
 
