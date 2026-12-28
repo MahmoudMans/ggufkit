@@ -281,8 +281,12 @@ pub fn scratch_bytes(
 }
 
 /// Classifies total required memory against `safe_budget_bytes`.
+///
+/// Uses exact `u128` rational arithmetic (`total * 100 <= budget * 85`) so exact
+/// 85% boundaries (such as `51 / 60` or `51 GiB / 60 GiB`) and values above `2^53`
+/// never suffer binary floating-point rounding drift.
 pub fn classify_verdict(total_bytes: u64, safe_budget_bytes: u64) -> FitVerdict {
-    if (total_bytes as f64) <= (safe_budget_bytes as f64) * 0.85 {
+    if u128::from(total_bytes) * 100 <= u128::from(safe_budget_bytes) * 85 {
         FitVerdict::Fits
     } else if total_bytes <= safe_budget_bytes {
         FitVerdict::Tight
@@ -293,11 +297,17 @@ pub fn classify_verdict(total_bytes: u64, safe_budget_bytes: u64) -> FitVerdict 
 
 /// Extracts exact model hyperparameters and weight byte breakdown from `gguf`.
 pub fn extract_model_memory_stats(gguf: &GgufFile) -> Result<ModelMemoryStats> {
-    let architecture = gguf
-        .get_metadata("general.architecture")
-        .and_then(GgufValue::as_str)
-        .unwrap_or("llama")
-        .to_string();
+    let architecture = match gguf.get_metadata("general.architecture") {
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| GgufError::InvalidMetadataType {
+                key: "general.architecture".to_string(),
+                expected: "STRING",
+                actual: value.value_type().to_string(),
+            })?
+            .to_string(),
+        None => "llama".to_string(),
+    };
     let model_name = gguf
         .get_metadata("general.name")
         .and_then(GgufValue::as_str)
@@ -437,7 +447,8 @@ pub fn calculate_fit(gguf: &GgufFile, options: &FitOptions) -> Result<FitReport>
             None
         } else {
             let weights_gb = (model.weights_bytes as f64) / BYTES_PER_GB;
-            Some(bw / weights_gb)
+            let tok_s = bw / weights_gb;
+            tok_s.is_finite().then_some(tok_s)
         }
     });
 
@@ -602,6 +613,8 @@ fn value_as_u64_flexible(key: &str, value: &GgufValue) -> Result<u64> {
         GgufValue::Uint16(v) => Ok(u64::from(*v)),
         GgufValue::Uint32(v) => Ok(u64::from(*v)),
         GgufValue::Uint64(v) => Ok(*v),
+        GgufValue::Int8(v) if *v >= 0 => Ok(*v as u64),
+        GgufValue::Int16(v) if *v >= 0 => Ok(*v as u64),
         GgufValue::Int32(v) if *v >= 0 => Ok(*v as u64),
         GgufValue::Int64(v) if *v >= 0 => Ok(*v as u64),
         other => Err(GgufError::InvalidMetadataType {
@@ -739,5 +752,94 @@ mod tests {
         assert_eq!(format_params(42), "42");
         assert_eq!(format_params(135_000_000), "135.00M");
         assert_eq!(format_params(7_200_000_000), "7.20B");
+    }
+
+    #[test]
+    fn classify_verdict_is_exact_at_85_pct_where_f64_underestimates() {
+        // In IEEE 754 f64, `60.0 * 0.85 = 50.99999999999999 < 51.0` even though 51 / 60 == 85%.
+        assert_eq!(classify_verdict(51, 60), FitVerdict::Fits);
+        assert_eq!(classify_verdict(52, 60), FitVerdict::Tight);
+        assert_eq!(classify_verdict(60, 60), FitVerdict::Tight);
+        assert_eq!(classify_verdict(61, 60), FitVerdict::Oom);
+
+        // 51 GiB out of 60 GiB safe budget (e.g., 80 GiB RAM * 75% headroom) is exact 85%.
+        let gib = 1024_u64 * 1024 * 1024;
+        assert_eq!(classify_verdict(51 * gib, 60 * gib), FitVerdict::Fits);
+        assert_eq!(classify_verdict(51 * gib + 1, 60 * gib), FitVerdict::Tight);
+
+        // Exact above 2^53 where f64 loses integer precision.
+        let big_budget = 20_u64 * (1_u64 << 54);
+        let big_85 = 17_u64 * (1_u64 << 54);
+        assert_eq!(classify_verdict(big_85, big_budget), FitVerdict::Fits);
+        assert_eq!(classify_verdict(big_85 + 1, big_budget), FitVerdict::Tight);
+    }
+
+    #[test]
+    fn fit_supports_int8_int16_metadata_and_rejects_non_string_arch() {
+        use crate::gguf::{GgufValueType, GGUF_MAGIC};
+
+        let write_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+
+        // Valid GGUF using Int8 and Int16 hyperparameters.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&5u64.to_le_bytes());
+
+        write_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&(GgufValueType::String as u32).to_le_bytes());
+        write_str(&mut buf, "qwen2");
+
+        write_str(&mut buf, "qwen2.block_count");
+        buf.extend_from_slice(&(GgufValueType::Int8 as u32).to_le_bytes());
+        buf.push(2i8 as u8);
+
+        write_str(&mut buf, "qwen2.embedding_length");
+        buf.extend_from_slice(&(GgufValueType::Int16 as u32).to_le_bytes());
+        buf.extend_from_slice(&64i16.to_le_bytes());
+
+        write_str(&mut buf, "qwen2.attention.head_count");
+        buf.extend_from_slice(&(GgufValueType::Int8 as u32).to_le_bytes());
+        buf.push(4i8 as u8);
+
+        write_str(&mut buf, "qwen2.attention.head_count_kv");
+        buf.extend_from_slice(&(GgufValueType::Int16 as u32).to_le_bytes());
+        buf.extend_from_slice(&2i16.to_le_bytes());
+
+        let gguf = GgufFile::from_bytes(buf).unwrap();
+        let report = calculate_fit(
+            &gguf,
+            &FitOptions {
+                ram_gb: Some(16.0),
+                ..Default::default()
+            },
+        )
+        .expect("fit should accept Int8/Int16 metadata");
+        assert_eq!(report.model.architecture, "qwen2");
+        assert_eq!(report.model.n_layers, 2);
+        assert_eq!(report.model.n_embd, 64);
+        assert_eq!(report.model.n_heads, 4);
+        assert_eq!(report.model.n_kv_heads, 2);
+        assert_eq!(report.model.head_dim, 16);
+
+        // Non-string general.architecture must fail with InvalidMetadataType instead of silently falling back.
+        let mut bad_arch = Vec::new();
+        bad_arch.extend_from_slice(&GGUF_MAGIC);
+        bad_arch.extend_from_slice(&3u32.to_le_bytes());
+        bad_arch.extend_from_slice(&0u64.to_le_bytes());
+        bad_arch.extend_from_slice(&1u64.to_le_bytes());
+        write_str(&mut bad_arch, "general.architecture");
+        bad_arch.extend_from_slice(&(GgufValueType::Uint32 as u32).to_le_bytes());
+        bad_arch.extend_from_slice(&7u32.to_le_bytes());
+
+        let bad_gguf = GgufFile::from_bytes(bad_arch).unwrap();
+        assert!(matches!(
+            extract_model_memory_stats(&bad_gguf),
+            Err(GgufError::InvalidMetadataType { ref key, .. }) if key == "general.architecture"
+        ));
     }
 }
