@@ -21,7 +21,7 @@ use ggufkit::ops::{self, MAX_THREADS};
 use ggufkit::sampler::{Sampler, SamplerConfig};
 use ggufkit::tokenizer::Tokenizer;
 use ggufkit::tui::{self, App};
-use ggufkit::verify::{verify_gguf, verify_gguf_file, VerifyIssue};
+use ggufkit::verify::{compute_file_sha256, verify_gguf, verify_gguf_file, VerifyIssue};
 use ggufkit::GgufError;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
@@ -1650,4 +1650,435 @@ fn build_runnable_ascii_llama_gguf(with_bos: bool, with_eos: bool) -> Vec<u8> {
         builder = builder.add_tensor_raw(name, dims, GgmlType::F32, encode_f32(&vec![fill; elems]));
     }
     builder.build_bytes()
+}
+
+/// 9. Named pipes (FIFOs), special devices (`/dev/zero`, `/dev/null`), directories, and broken
+///    stdout pipes (`EPIPE`) must fail immediately and cleanly — never hang or panic.
+#[test]
+fn fifo_special_files_and_broken_pipes_never_hang_or_panic() {
+    let dir = tempdir().expect("tempdir");
+
+    // Directory rejected immediately by both `GgufFile::open` and `compute_file_sha256`.
+    assert!(matches!(GgufFile::open(dir.path()), Err(GgufError::Io(_))));
+    assert!(matches!(
+        compute_file_sha256(dir.path()),
+        Err(GgufError::Io(_))
+    ));
+
+    // On Unix, test real FIFO (named pipe with no writer) plus `/dev/zero` and `/dev/null`.
+    #[cfg(unix)]
+    {
+        use std::path::Path;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for special in [Path::new("/dev/null"), Path::new("/dev/zero")] {
+            if special.exists() {
+                assert!(
+                    matches!(GgufFile::open(special), Err(GgufError::Io(_))),
+                    "GgufFile::open({special:?}) must fail with Io error"
+                );
+                assert!(
+                    matches!(compute_file_sha256(special), Err(GgufError::Io(_))),
+                    "compute_file_sha256({special:?}) must fail immediately instead of hanging"
+                );
+            }
+        }
+
+        let fifo_path = dir.path().join("hostile_fifo.gguf");
+        let mkfifo_status = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(mkfifo_status.success(), "mkfifo failed");
+
+        // Run FIFO checks on a background thread with a strict 2-second deadline so a
+        // regression fails the test quickly instead of hanging the suite forever.
+        let fifo_clone = fifo_path.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let r1 = matches!(GgufFile::open(&fifo_clone), Err(GgufError::Io(_)));
+            let r2 = matches!(verify_gguf(&fifo_clone, false), Err(GgufError::Io(_)));
+            let r3 = matches!(verify_gguf(&fifo_clone, true), Err(GgufError::Io(_)));
+            let r4 = matches!(compute_file_sha256(&fifo_clone), Err(GgufError::Io(_)));
+            let _ = tx.send((r1, r2, r3, r4));
+        });
+        let (r1, r2, r3, r4) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("FIFO open/verify/sha256 hung for >2s!");
+        assert!(r1 && r2 && r3 && r4, "all FIFO calls must return Io error");
+    }
+
+    // Broken stdout pipe (`EPIPE`) on `verify` and `fit` (human & JSON) must exit cleanly,
+    // never panic with exit code 101.
+    let model_path = dir.path().join("epipe_model.gguf");
+    fs::write(&model_path, build_tiny_llama_gguf(GgmlType::F32, false)).expect("write model");
+    for args in [
+        &["verify"][..],
+        &["verify", "--json"][..],
+        &["fit"][..],
+        &["fit", "--json"][..],
+    ] {
+        let mut child = ggufkit_bin()
+            .args(args)
+            .arg(&model_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn ggufkit");
+        // Drop the read end of stdout immediately so writing triggers EPIPE (Rust ignores SIGPIPE).
+        drop(child.stdout.take());
+        let output = child.wait_with_output().expect("wait child");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("panicked at"),
+            "subcommand {args:?} panicked on broken pipe: {stderr}"
+        );
+        assert_ne!(
+            output.status.code(),
+            Some(101),
+            "subcommand {args:?} exited with Rust panic code 101: {stderr}"
+        );
+    }
+}
+
+/// 10. Duplicate `general.alignment` masking, unaligned `alignment = 1` NEON inference,
+///     TUI `BarChart` overflow clamping, bounded huge string previews, and empty-row `TableState`.
+#[test]
+fn duplicate_alignment_masking_unaligned_models_and_hostile_tui_barchart_and_strings() {
+    // (a) Duplicate `general.alignment` where first entry is invalid and second is valid (32)
+    //     must be rejected rather than silently masked by last-wins HashMap insertion.
+    let invalid_first_cases: &[(GgufValueType, &[u8], bool)] = &[
+        (GgufValueType::Uint32, &0u32.to_le_bytes(), true),
+        (GgufValueType::Uint32, &3u32.to_le_bytes(), true),
+        (GgufValueType::Int32, &(-32i32).to_le_bytes(), true),
+        (GgufValueType::String, &[0, 0, 0, 0, 0, 0, 0, 0], false),
+    ];
+    for &(vt, val_bytes, expect_align_err) in invalid_first_cases {
+        let mut raw = header_bytes(GGUF_MAGIC, 3, 0, 2);
+        write_gguf_string(&mut raw, "general.alignment");
+        raw.extend_from_slice(&(vt as u32).to_le_bytes());
+        raw.extend_from_slice(val_bytes);
+        write_gguf_string(&mut raw, "general.alignment");
+        raw.extend_from_slice(&(GgufValueType::Uint32 as u32).to_le_bytes());
+        raw.extend_from_slice(&32u32.to_le_bytes());
+
+        let res = GgufFile::from_bytes(raw);
+        if expect_align_err {
+            assert!(
+                matches!(res, Err(GgufError::InvalidAlignment(_))),
+                "invalid earlier alignment ({vt}) must not be masked by later valid duplicate"
+            );
+        } else {
+            assert!(
+                matches!(res, Err(GgufError::InvalidMetadataType { .. })),
+                "wrong-type earlier alignment ({vt}) must not be masked by later valid duplicate"
+            );
+        }
+    }
+
+    // Duplicate *valid* `general.alignment` (32 then 64) still parses so `verify` reports it.
+    {
+        let mut raw = header_bytes(GGUF_MAGIC, 3, 0, 2);
+        write_gguf_string(&mut raw, "general.alignment");
+        raw.extend_from_slice(&(GgufValueType::Uint32 as u32).to_le_bytes());
+        raw.extend_from_slice(&32u32.to_le_bytes());
+        write_gguf_string(&mut raw, "general.alignment");
+        raw.extend_from_slice(&(GgufValueType::Uint32 as u32).to_le_bytes());
+        raw.extend_from_slice(&64u32.to_le_bytes());
+        let parsed = GgufFile::from_bytes(raw).expect("duplicate valid alignments parse");
+        assert_eq!(parsed.alignment(), 64);
+        let rep = verify_gguf_file(&parsed);
+        assert!(!rep.ok);
+        assert!(rep.issues.iter().any(|i| matches!(
+            i,
+            VerifyIssue::DuplicateMetadataKey { key } if key == "general.alignment"
+        )));
+    }
+
+    // (b) End-to-end unaligned `general.alignment = 1` forward pass across F32/Q8_0/Q4_0
+    //     (verifies unaligned mmap tensor slices through NEON/scalar matvec with no UB/panic).
+    for ty in [GgmlType::F32, GgmlType::Q8_0, GgmlType::Q4_0] {
+        let mut raw = SyntheticGgufBuilder::new()
+            .alignment(1)
+            // Odd-length value ensures header_end_offset % 4 != 0
+            .add_kv("general.architecture", GgufValue::String("llama".into()))
+            .add_kv("general.name", GgufValue::String("odd".into()))
+            .add_kv("llama.block_count", GgufValue::Uint32(1))
+            .add_kv("llama.embedding_length", GgufValue::Uint32(32))
+            .add_kv("llama.feed_forward_length", GgufValue::Uint32(64))
+            .add_kv("llama.attention.head_count", GgufValue::Uint32(4))
+            .add_kv("llama.attention.head_count_kv", GgufValue::Uint32(2))
+            .add_kv(
+                "llama.attention.layer_norm_rms_epsilon",
+                GgufValue::Float32(1e-5),
+            )
+            .add_kv("llama.context_length", GgufValue::Uint32(8));
+
+        let encode_mat = |rows: usize, cols: usize| -> Vec<u8> {
+            let vals = vec![0.05_f32; rows * cols];
+            match ty {
+                GgmlType::F32 => encode_f32(&vals),
+                GgmlType::Q8_0 => encode_q8_0(&vals),
+                GgmlType::Q4_0 => encode_q4_0(&vals),
+                _ => unreachable!(),
+            }
+        };
+        raw = raw
+            .add_tensor_raw("token_embd.weight", vec![32, 4], ty, encode_mat(4, 32))
+            .add_tensor_raw(
+                "output_norm.weight",
+                vec![32],
+                GgmlType::F32,
+                encode_f32(&[1.0; 32]),
+            )
+            .add_tensor_raw(
+                "blk.0.attn_norm.weight",
+                vec![32],
+                GgmlType::F32,
+                encode_f32(&[1.0; 32]),
+            )
+            .add_tensor_raw("blk.0.attn_q.weight", vec![32, 32], ty, encode_mat(32, 32))
+            .add_tensor_raw("blk.0.attn_k.weight", vec![32, 16], ty, encode_mat(16, 32))
+            .add_tensor_raw("blk.0.attn_v.weight", vec![32, 16], ty, encode_mat(16, 32))
+            .add_tensor_raw(
+                "blk.0.attn_output.weight",
+                vec![32, 32],
+                ty,
+                encode_mat(32, 32),
+            )
+            .add_tensor_raw(
+                "blk.0.ffn_norm.weight",
+                vec![32],
+                GgmlType::F32,
+                encode_f32(&[1.0; 32]),
+            )
+            .add_tensor_raw(
+                "blk.0.ffn_gate.weight",
+                vec![32, 64],
+                ty,
+                encode_mat(64, 32),
+            )
+            .add_tensor_raw("blk.0.ffn_up.weight", vec![32, 64], ty, encode_mat(64, 32))
+            .add_tensor_raw(
+                "blk.0.ffn_down.weight",
+                vec![64, 32],
+                ty,
+                encode_mat(32, 64),
+            );
+
+        let gguf = GgufFile::from_bytes(raw.build_bytes()).expect("alignment=1 model parses");
+        assert_eq!(gguf.alignment(), 1);
+        let model = LlamaModel::from_gguf(&gguf).expect("alignment=1 model loads");
+        let mut kv = model.new_kv_cache(4).unwrap();
+        let mut scratch = model.new_scratch(4).unwrap();
+        let logits = model.forward(0, 0, &mut kv, &mut scratch).unwrap();
+        assert!(logits.iter().all(|v| v.is_finite()));
+    }
+
+    // (c) TUI BarChart overflow clamping, huge string preview bounds, and empty-row TableState
+    let huge_str = "A".repeat(200_000);
+    let huge_arr = vec![GgufValue::String("B".repeat(50_000)); 5];
+    let hostile_tui_gguf = GgufFile::from_bytes(
+        SyntheticGgufBuilder::new()
+            .add_kv("general.name", GgufValue::String(huge_str))
+            .add_kv("huge.array", GgufValue::Array(huge_arr))
+            .add_tensor_raw("w", vec![32], GgmlType::F32, encode_f32(&[1.0; 32]))
+            .build_bytes(),
+    )
+    .expect("hostile tui gguf parses");
+
+    let mut app = App::from_gguf(
+        &hostile_tui_gguf,
+        Some("hostile.gguf".into()),
+        &FitOptions::default(),
+    );
+    // Summaries and expanded previews must stay strictly bounded regardless of input string sizes.
+    for entry in &app.kv_entries {
+        assert!(
+            entry.summary.len() < 1024,
+            "KV summary for '{}' was unbounded ({} bytes)",
+            entry.key,
+            entry.summary.len()
+        );
+        assert!(
+            entry.expanded.len() <= 16_384,
+            "KV expanded preview for '{}' was unbounded ({} bytes)",
+            entry.key,
+            entry.expanded.len()
+        );
+    }
+
+    // Inject BarChart overflow condition (q.bytes = u64::MAX while weights_bytes = 1)
+    // and all-invalid filtered indices -> draw() must never overflow or panic across any shape.
+    app.weights_bytes = 1;
+    if let Some(first) = app.quant_breakdown.first_mut() {
+        first.bytes = u64::MAX;
+    }
+    app.kv_filtered = vec![usize::MAX];
+    app.kv_preview_expanded = true;
+    app.tensor_filtered = vec![usize::MAX];
+
+    for (w, h) in [
+        (0u16, 20u16),
+        (20, 0),
+        (1, 20),
+        (2, 20),
+        (3, 20),
+        (20, 1),
+        (20, 3),
+        (20, 4),
+        (80, 24),
+    ] {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        for tab in tui::Tab::ALL {
+            app.active_tab = tab;
+            terminal.draw(|f| tui::draw(f, &app)).unwrap();
+        }
+    }
+}
+
+/// 11. Hostile `bench` CLI flags, extreme subnormal/`±inf` sampler configs, and pathological
+///     tokenizer inputs across SentencePiece and all 4 GPT-2 pre-tokenizers.
+#[test]
+fn hostile_bench_cli_extreme_sampler_and_pathological_pretokenizers() {
+    let dir = tempdir().expect("tempdir");
+    let model_path = dir.path().join("bench_model.gguf");
+    fs::write(&model_path, build_tiny_llama_gguf(GgmlType::Q4_0, false)).expect("write model");
+
+    // (a) Hostile `bench` subprocess invocations must fail cleanly without panicking
+    for args in [
+        &["--tokens", "0"][..],
+        &["--threads", "0"][..],
+        &["--threads", "1,0"][..],
+        &["--threads", "999999"][..],
+        &["--threads", ""][..],
+        &["--threads", ","][..],
+    ] {
+        let out = ggufkit_bin()
+            .arg("bench")
+            .arg(&model_path)
+            .args(args)
+            .output()
+            .expect("spawn ggufkit bench");
+        assert!(
+            !out.status.success(),
+            "bench with {args:?} must exit non-zero"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("panicked at"),
+            "bench with {args:?} panicked: {stderr}"
+        );
+    }
+
+    // (b) Extreme Sampler configurations (subnormal temp/top_p/repeat_penalty, ±inf/NaN logits)
+    let extreme_cfgs = [
+        SamplerConfig {
+            temp: f32::from_bits(1),
+            top_k: usize::MAX,
+            top_p: f32::from_bits(1),
+            repeat_penalty: f32::from_bits(1),
+            repeat_last_n: usize::MAX,
+            seed: 1,
+        },
+        SamplerConfig {
+            temp: f32::MAX,
+            top_k: 0,
+            top_p: 1.0,
+            repeat_penalty: f32::MAX,
+            repeat_last_n: 16,
+            seed: 2,
+        },
+    ];
+    let extreme_logits: &[&[f32]] = &[
+        &[f32::INFINITY, f32::INFINITY, 1.0],
+        &[f32::NEG_INFINITY, f32::NEG_INFINITY],
+        &[f32::NAN, f32::MAX, -f32::MAX, 0.0],
+        &[-0.0, 0.0, f32::NAN],
+    ];
+    for cfg in extreme_cfgs {
+        let mut sampler = Sampler::with_capacity(cfg, 4).expect("valid extreme sampler");
+        for &logits in extreme_logits {
+            let tok = sampler
+                .sample(logits, &[0, 1, 9999])
+                .expect("non-all-NaN logits must sample cleanly");
+            assert!(tok < logits.len());
+        }
+    }
+
+    // (c) Extreme SentencePiece (±inf scores, empty token "", control-only vocab)
+    let spm_inf = SyntheticGgufBuilder::new()
+        .add_kv("tokenizer.ggml.model", GgufValue::String("llama".into()))
+        .add_kv(
+            "tokenizer.ggml.tokens",
+            GgufValue::Array(vec![
+                GgufValue::String("".into()),
+                GgufValue::String("\u{2581}".into()),
+                GgufValue::String("a".into()),
+                GgufValue::String("b".into()),
+                GgufValue::String("ab".into()),
+            ]),
+        )
+        .add_kv(
+            "tokenizer.ggml.scores",
+            GgufValue::Array(vec![
+                GgufValue::Float32(0.0),
+                GgufValue::Float32(f32::NEG_INFINITY),
+                GgufValue::Float32(-1.0),
+                GgufValue::Float32(-1.0),
+                GgufValue::Float32(f32::INFINITY),
+            ]),
+        )
+        .build_bytes();
+    let tok_inf = Tokenizer::from_gguf(&GgufFile::from_bytes(spm_inf).unwrap()).unwrap();
+    let ids = tok_inf.encode("ab", false).unwrap();
+    assert_eq!(tok_inf.decode(&ids).unwrap(), "ab");
+
+    // Control-only vocab returns clean Tokenizer error instead of panicking
+    let ctrl_only = SyntheticGgufBuilder::new()
+        .add_kv("tokenizer.ggml.model", GgufValue::String("llama".into()))
+        .add_kv(
+            "tokenizer.ggml.tokens",
+            GgufValue::Array(vec![GgufValue::String("<s>".into())]),
+        )
+        .add_kv(
+            "tokenizer.ggml.token_type",
+            GgufValue::Array(vec![GgufValue::Int32(3)]),
+        )
+        .build_bytes();
+    let ctrl_tok = Tokenizer::from_gguf(&GgufFile::from_bytes(ctrl_only).unwrap()).unwrap();
+    assert!(matches!(
+        ctrl_tok.encode("abc", false),
+        Err(GgufError::Tokenizer(_))
+    ));
+
+    // (d) All 4 GPT-2 pre-tokenizers on pathological inputs (lossless round-trip, no hang/panic)
+    let mut gpt2_vocab = Vec::with_capacity(256);
+    for b in 0u8..=255 {
+        gpt2_vocab.push(GgufValue::String(
+            ggufkit::tokenizer::gpt2_byte_to_char(b).to_string(),
+        ));
+    }
+    let pathological = format!(
+        "{} 's 'T 'RE 've\r\n\r\n\t\t  \u{00A0}ⅠⅡ1234567890 e\u{0301} 🦀\0\x1b[31m!!!\n  ",
+        " ".repeat(4096)
+    );
+    for pre in ["gpt-2", "smollm2", "qwen2", "llama3"] {
+        let raw = SyntheticGgufBuilder::new()
+            .add_kv("tokenizer.ggml.model", GgufValue::String("gpt2".into()))
+            .add_kv("tokenizer.ggml.pre", GgufValue::String(pre.into()))
+            .add_kv(
+                "tokenizer.ggml.tokens",
+                GgufValue::Array(gpt2_vocab.clone()),
+            )
+            .build_bytes();
+        let tok = Tokenizer::from_gguf(&GgufFile::from_bytes(raw).unwrap()).unwrap();
+        let ids = tok.encode(&pathological, false).unwrap();
+        assert_eq!(
+            tok.decode(&ids).unwrap(),
+            pathological,
+            "pre-tokenizer '{pre}' must be lossless on pathological UTF-8"
+        );
+    }
 }
