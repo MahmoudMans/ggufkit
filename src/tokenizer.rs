@@ -663,7 +663,7 @@ impl Tokenizer {
     }
 
     fn encode_sentencepiece(&self, text: &str, out: &mut Vec<usize>) -> Result<()> {
-        let mut escaped = String::with_capacity(text.len() + 3);
+        let mut escaped = String::with_capacity(text.len().saturating_add(3));
         if self.add_space_prefix {
             escaped.push(SENTENCEPIECE_SPACE);
         }

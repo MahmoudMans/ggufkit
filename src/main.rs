@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -94,14 +94,16 @@ fn run(cli: Cli) -> Result<bool> {
                 batch_size: 1,
             };
             let report = fit::calculate_fit(&gguf, &options)?;
+            let mut stdout = io::stdout().lock();
             if json {
                 let encoded = serde_json::to_string_pretty(&report).map_err(|err| {
                     GgufError::InvalidArgument(format!("JSON serialization failed: {err}"))
                 })?;
-                println!("{encoded}");
+                writeln!(stdout, "{encoded}")?;
             } else {
-                print!("{report}");
+                write!(stdout, "{report}")?;
             }
+            stdout.flush()?;
             Ok(true)
         }
         Commands::Inspect { model } => {
@@ -114,14 +116,16 @@ fn run(cli: Cli) -> Result<bool> {
             json,
         } => {
             let report = verify::verify_gguf(&model, sha256)?;
+            let mut stdout = io::stdout().lock();
             if json {
                 let encoded = serde_json::to_string_pretty(&report).map_err(|err| {
                     GgufError::InvalidArgument(format!("JSON serialization failed: {err}"))
                 })?;
-                println!("{encoded}");
+                writeln!(stdout, "{encoded}")?;
             } else {
-                print!("{report}");
+                write!(stdout, "{report}")?;
             }
+            stdout.flush()?;
             Ok(report.ok)
         }
         Commands::Run {
@@ -178,7 +182,9 @@ fn run(cli: Cli) -> Result<bool> {
             threads,
         } => {
             let resolved_threads = threads.unwrap_or_else(|| {
-                vec![std::thread::available_parallelism().map_or(1, usize::from)]
+                vec![std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .clamp(1, ggufkit::ops::MAX_THREADS)]
             });
             let gguf = GgufFile::open(&model)?;
             let options = BenchOptions {
@@ -198,7 +204,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(err) => {
-            eprintln!("error: {err}");
+            let _ = writeln!(io::stderr(), "error: {err}");
             ExitCode::FAILURE
         }
     }
