@@ -342,7 +342,17 @@ pub fn extract_model_memory_stats(gguf: &GgufFile) -> Result<ModelMemoryStats> {
         .map(str::to_owned);
 
     let n_layers = read_required_u64(gguf, &format!("{architecture}.block_count"))?;
+    if n_layers == 0 {
+        return Err(GgufError::InvalidArgument(format!(
+            "{architecture}.block_count must be greater than 0"
+        )));
+    }
     let n_embd = read_required_u64(gguf, &format!("{architecture}.embedding_length"))?;
+    if n_embd == 0 {
+        return Err(GgufError::InvalidArgument(format!(
+            "{architecture}.embedding_length must be greater than 0"
+        )));
+    }
     let n_heads = read_required_u64(gguf, &format!("{architecture}.attention.head_count"))?;
     if n_heads == 0 {
         return Err(GgufError::InvalidArgument(format!(
@@ -367,7 +377,7 @@ pub fn extract_model_memory_stats(gguf: &GgufFile) -> Result<ModelMemoryStats> {
     }
 
     let train_context_length = read_optional_u64(gguf, &format!("{architecture}.context_length"))?;
-    let vocab_size = infer_vocab_size(gguf, &architecture);
+    let vocab_size = infer_vocab_size(gguf, &architecture)?;
 
     let mut total_params: u64 = 0;
     let mut weights_bytes: u64 = 0;
@@ -674,21 +684,23 @@ fn read_required_u64(gguf: &GgufFile, key: &str) -> Result<u64> {
     value_as_u64_flexible(key, value)
 }
 
-fn infer_vocab_size(gguf: &GgufFile, arch: &str) -> u64 {
-    if let Some(tokens) = gguf
-        .get_metadata("tokenizer.ggml.tokens")
-        .and_then(GgufValue::as_array)
-    {
-        return tokens.len() as u64;
-    }
+fn infer_vocab_size(gguf: &GgufFile, arch: &str) -> Result<u64> {
     if let Some(embd) = gguf.tensor_by_name("token_embd.weight") {
-        if embd.dims.len() >= 2 {
-            return embd.dims[1];
+        if embd.dims.len() == 2 {
+            return Ok(embd.dims[1]);
         }
     }
-    gguf.get_metadata(&format!("{arch}.vocab_size"))
-        .and_then(|v| value_as_u64_flexible("vocab_size", v).ok())
-        .unwrap_or(0)
+    if let Some(tokens) = gguf.get_metadata("tokenizer.ggml.tokens") {
+        let items = tokens
+            .as_array()
+            .ok_or_else(|| GgufError::InvalidMetadataType {
+                key: "tokenizer.ggml.tokens".to_string(),
+                expected: "ARRAY",
+                actual: tokens.value_type().to_string(),
+            })?;
+        return Ok(items.len() as u64);
+    }
+    Ok(read_optional_u64(gguf, &format!("{arch}.vocab_size"))?.unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -895,5 +907,111 @@ mod tests {
         assert_eq!(compute_safe_budget(u64::MAX, 100.0), u64::MAX);
         assert_eq!(compute_safe_budget(u64::MAX, 50.0), u64::MAX / 2);
         assert!(compute_safe_budget(u64::MAX, 99.9999) > u64::MAX / 2);
+    }
+
+    #[test]
+    fn rejects_zero_layers_zero_embd_bad_vocab_and_prefers_padded_embd_vocab() {
+        use crate::gguf::{align_up, GgmlType, GgufValueType, GGUF_MAGIC};
+
+        let write_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let make_gguf = |block_count: u32,
+                         n_embd: u32,
+                         extra_kv: Option<(&str, GgufValueType, Vec<u8>)>,
+                         with_padded_embd: bool| {
+            let tensor_count = u64::from(with_padded_embd);
+            let kv_count = 5u64 + u64::from(extra_kv.is_some());
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&GGUF_MAGIC);
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&tensor_count.to_le_bytes());
+            buf.extend_from_slice(&kv_count.to_le_bytes());
+
+            write_str(&mut buf, "general.architecture");
+            buf.extend_from_slice(&(GgufValueType::String as u32).to_le_bytes());
+            write_str(&mut buf, "qwen2");
+
+            write_str(&mut buf, "qwen2.block_count");
+            buf.extend_from_slice(&(GgufValueType::Uint32 as u32).to_le_bytes());
+            buf.extend_from_slice(&block_count.to_le_bytes());
+
+            write_str(&mut buf, "qwen2.embedding_length");
+            buf.extend_from_slice(&(GgufValueType::Uint32 as u32).to_le_bytes());
+            buf.extend_from_slice(&n_embd.to_le_bytes());
+
+            write_str(&mut buf, "qwen2.attention.head_count");
+            buf.extend_from_slice(&(GgufValueType::Uint32 as u32).to_le_bytes());
+            buf.extend_from_slice(&4u32.to_le_bytes());
+
+            write_str(&mut buf, "qwen2.attention.key_length");
+            buf.extend_from_slice(&(GgufValueType::Uint32 as u32).to_le_bytes());
+            buf.extend_from_slice(&16u32.to_le_bytes());
+
+            if let Some((k, vt, raw)) = extra_kv {
+                write_str(&mut buf, k);
+                buf.extend_from_slice(&(vt as u32).to_le_bytes());
+                buf.extend_from_slice(&raw);
+            }
+
+            if with_padded_embd {
+                write_str(&mut buf, "token_embd.weight");
+                buf.extend_from_slice(&2u32.to_le_bytes());
+                buf.extend_from_slice(&64u64.to_le_bytes());
+                buf.extend_from_slice(&32u64.to_le_bytes());
+                buf.extend_from_slice(&(GgmlType::F32 as u32).to_le_bytes());
+                buf.extend_from_slice(&0u64.to_le_bytes());
+                let start = align_up(buf.len(), 32).unwrap();
+                buf.resize(start + 64 * 32 * 4, 0);
+            }
+            GgufFile::from_bytes(buf).unwrap()
+        };
+
+        // Zero block_count rejected
+        let zero_layers = make_gguf(0, 64, None, false);
+        assert!(matches!(
+            extract_model_memory_stats(&zero_layers),
+            Err(GgufError::InvalidArgument(ref msg)) if msg.contains("block_count")
+        ));
+
+        // Zero embedding_length rejected even when key_length is explicitly non-zero
+        let zero_embd = make_gguf(2, 0, None, false);
+        assert!(matches!(
+            extract_model_memory_stats(&zero_embd),
+            Err(GgufError::InvalidArgument(ref msg)) if msg.contains("embedding_length")
+        ));
+
+        // Negative fallback {arch}.vocab_size rejected instead of silently defaulting to 0
+        let bad_vocab = make_gguf(
+            2,
+            64,
+            Some((
+                "qwen2.vocab_size",
+                GgufValueType::Int32,
+                (-50i32).to_le_bytes().to_vec(),
+            )),
+            false,
+        );
+        assert!(matches!(
+            extract_model_memory_stats(&bad_vocab),
+            Err(GgufError::InvalidMetadataType { ref key, .. }) if key == "qwen2.vocab_size"
+        ));
+
+        // Padded token_embd.weight dims[1] = 32 takes precedence over 10-item tokenizer.ggml.tokens
+        let mut tok_raw = Vec::new();
+        tok_raw.extend_from_slice(&(GgufValueType::String as u32).to_le_bytes());
+        tok_raw.extend_from_slice(&10u64.to_le_bytes());
+        for i in 0..10 {
+            write_str(&mut tok_raw, &format!("t{i}"));
+        }
+        let padded = make_gguf(
+            2,
+            64,
+            Some(("tokenizer.ggml.tokens", GgufValueType::Array, tok_raw)),
+            true,
+        );
+        let stats = extract_model_memory_stats(&padded).expect("padded model stats");
+        assert_eq!(stats.vocab_size, 32);
     }
 }
