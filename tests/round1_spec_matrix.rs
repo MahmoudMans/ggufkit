@@ -1178,6 +1178,80 @@ fn cli_fit_json_schema_exact_formulas_70b_scale_and_all_three_verdicts() {
     assert!(human_txt.contains("Q4_0 KV"));
     assert!(human_txt.contains("128k"));
 
+    // 4. Exact u128 headroom math via CLI (100 GiB @ 29%, 57%, 58% where f64 truncates by -1 B)
+    // and padded token_embd.weight dims[1] precedence over tokenizer.ggml.tokens.
+    let gib = 1024_u64 * 1024 * 1024;
+    for pct in [29_u64, 57, 58] {
+        let out_exact = Command::new(ggufkit_bin())
+            .args([
+                "fit",
+                path.to_str().unwrap(),
+                "--ram-gb",
+                "100",
+                "--headroom-pct",
+                &pct.to_string(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out_exact.status.success());
+        let j_exact: Value = serde_json::from_slice(&out_exact.stdout).unwrap();
+        assert_eq!(
+            j_exact["safe_budget_bytes"].as_u64(),
+            Some(pct * gib),
+            "100 GiB @ {pct}% must be exact {pct} GiB"
+        );
+    }
+
+    let padded_path = SyntheticGgufBuilder::new()
+        .add_kv("general.architecture", GgufValue::String("qwen2".into()))
+        .add_kv("qwen2.block_count", GgufValue::Uint32(2))
+        .add_kv("qwen2.embedding_length", GgufValue::Uint32(64))
+        .add_kv("qwen2.attention.head_count", GgufValue::Uint32(4))
+        .add_kv(
+            "tokenizer.ggml.tokens",
+            GgufValue::Array(
+                (0..10)
+                    .map(|i| GgufValue::String(format!("t{i}")))
+                    .collect(),
+            ),
+        )
+        .add_tensor_raw(
+            "token_embd.weight",
+            vec![64, 32],
+            GgmlType::F32,
+            encode_f32(&vec![0.0; 64 * 32]),
+        )
+        .write_to_dir(dir.path(), "qwen2_padded_fit.gguf");
+    let padded_out = Command::new(ggufkit_bin())
+        .args([
+            "fit",
+            padded_path.to_str().unwrap(),
+            "--ram-gb",
+            "16",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(padded_out.status.success());
+    let padded_j: Value = serde_json::from_slice(&padded_out.stdout).unwrap();
+    assert_eq!(padded_j["model"]["vocab_size"].as_u64(), Some(32));
+
+    // Zero block_count / zero embedding_length must fail `fit` cleanly.
+    let zero_layers_path = SyntheticGgufBuilder::new()
+        .add_kv("general.architecture", GgufValue::String("llama".into()))
+        .add_kv("llama.block_count", GgufValue::Uint32(0))
+        .add_kv("llama.embedding_length", GgufValue::Uint32(64))
+        .add_kv("llama.attention.head_count", GgufValue::Uint32(4))
+        .write_to_dir(dir.path(), "zero_layers.gguf");
+    let zero_out = Command::new(ggufkit_bin())
+        .args(["fit", zero_layers_path.to_str().unwrap(), "--ram-gb", "16"])
+        .output()
+        .unwrap();
+    assert!(!zero_out.status.success());
+    assert!(zero_out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&zero_out.stderr).trim().is_empty());
+
     // Unsupported architecture `gemma2` is rejected cleanly by `run` and `bench`
     for args in [
         vec!["run", path_70b.to_str().unwrap(), "--prompt", "hi"],
@@ -1313,6 +1387,42 @@ fn cli_verify_checks_alignment_block_divisibility_2d_ne0_bounds_and_overlaps() {
         .unwrap()
         .iter()
         .any(|i| i["kind"].as_str() == Some("overlap")));
+
+    // (f) Duplicate metadata keys and duplicate non-overlapping tensor names must fail verify!
+    let dups = SyntheticGgufBuilder::new()
+        .add_kv("general.name", GgufValue::String("first".into()))
+        .add_kv("general.name", GgufValue::String("second".into()))
+        .add_tensor_at_offset(
+            "dup.weight",
+            vec![8],
+            GgmlType::F32,
+            0,
+            encode_f32(&[0.0; 8]),
+        )
+        .add_tensor_at_offset(
+            "dup.weight",
+            vec![8],
+            GgmlType::F32,
+            32,
+            encode_f32(&[0.0; 8]),
+        )
+        .write_to_dir(dir.path(), "duplicates.gguf");
+    let out = Command::new(ggufkit_bin())
+        .args(["verify", dups.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stderr.is_empty());
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"].as_bool(), Some(false));
+    let dup_issues = j["issues"].as_array().unwrap();
+    assert!(dup_issues.iter().any(|i| {
+        i["kind"].as_str() == Some("duplicate_metadata_key")
+            && i["key"].as_str() == Some("general.name")
+    }));
+    assert!(dup_issues.iter().any(|i| {
+        i["kind"].as_str() == Some("duplicate_tensor") && i["name"].as_str() == Some("dup.weight")
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -1618,6 +1728,8 @@ fn cli_defaults_human_outputs_and_invalid_flag_rejections() {
     // 4. Invalid CLI argument values across `fit`, `run`, `bench` exit non-zero with empty stdout and stderr error.
     let bad_cli_cases: Vec<Vec<&str>> = vec![
         vec!["fit", p, "--ram-gb", "0"],
+        vec!["fit", p, "--ram-gb", "1e20"],
+        vec!["fit", p, "--ram-gb", "1e300"],
         vec!["fit", p, "--headroom-pct", "0"],
         vec!["fit", p, "--headroom-pct", "101"],
         vec!["fit", p, "--bandwidth-gbs", "0"],
