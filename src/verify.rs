@@ -320,9 +320,28 @@ pub fn verify_gguf_file(gguf: &GgufFile) -> VerifyReport {
     }
 }
 
-/// Streams a file in fixed-size chunks through SHA-256 and returns the lowercase hex digest.
+/// Streams a regular file in fixed-size chunks through SHA-256 and returns the lowercase hex digest.
 pub fn compute_file_sha256(path: impl AsRef<Path>) -> Result<String> {
-    let file = File::open(path)?;
+    let path_ref = path.as_ref();
+    // Check `stat(2)` before `open(2)` so FIFOs do not block indefinitely in `File::open`
+    // and infinite character devices such as `/dev/zero` cannot hang the read loop.
+    let pre_meta = std::fs::metadata(path_ref)?;
+    if !pre_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "SHA-256 target path is not a regular file",
+        )
+        .into());
+    }
+    let file = File::open(path_ref)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "SHA-256 target path is not a regular file",
+        )
+        .into());
+    }
     let mut reader = BufReader::new(file);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; SHA256_BUF_SIZE];

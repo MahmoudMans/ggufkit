@@ -75,7 +75,19 @@ pub struct GgufFile {
 impl GgufFile {
     /// Opens and memory-maps a `.gguf` file from disk without loading weights into RAM.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let file = File::open(path)?;
+        let path_ref = path.as_ref();
+        // Check `stat(2)` before `open(2)` so opening a FIFO (named pipe) with no writer
+        // returns an immediate error instead of blocking indefinitely inside `File::open`.
+        let pre_meta = std::fs::metadata(path_ref)?;
+        if !pre_meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "GGUF path is not a regular file",
+            )
+            .into());
+        }
+        let file = File::open(path_ref)?;
+        // Re-check `fstat(2)` on the opened descriptor to guard against TOCTOU swaps.
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(std::io::Error::new(
