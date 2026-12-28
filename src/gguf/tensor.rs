@@ -315,7 +315,14 @@ impl TensorInfo {
         let elements = self.num_elements()?;
         let (block_elems, block_bytes) = self.ggml_type.block_info();
         let block_elems_u64 = block_elems as u64;
-        let ne0 = self.dims[0];
+        let ne0 = self
+            .dims
+            .first()
+            .copied()
+            .ok_or_else(|| GgufError::InvalidTensorDimensions {
+                name: self.name.clone(),
+                reason: "tensor has no dimensions".to_string(),
+            })?;
         if !ne0.is_multiple_of(block_elems_u64) {
             return Err(GgufError::TensorBlockAlignment {
                 name: self.name.clone(),

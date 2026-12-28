@@ -127,12 +127,40 @@ impl GgufFile {
                 "metadata KV",
             )?;
             let kv_cap = kv_count.min(MAX_PREALLOC_ENTRIES);
-            let mut metadata = Vec::with_capacity(kv_cap);
-            let mut metadata_index = HashMap::with_capacity(kv_cap);
+            let mut metadata = Vec::new();
+            metadata.try_reserve(kv_cap).map_err(|err| {
+                GgufError::BoundsOverflow(format!(
+                    "GGUF metadata vector allocation failed (capacity {kv_cap}): {err}"
+                ))
+            })?;
+            let mut metadata_index = HashMap::new();
+            metadata_index.try_reserve(kv_cap).map_err(|err| {
+                GgufError::BoundsOverflow(format!(
+                    "GGUF metadata index allocation failed (capacity {kv_cap}): {err}"
+                ))
+            })?;
+            let mut parsed_alignment: Option<usize> = None;
             for idx in 0..kv_count {
                 let key = cursor.read_gguf_string()?;
                 let value_type = GgufValueType::try_from(cursor.read_u32()?)?;
                 let value = GgufValue::parse_cursor(&mut cursor, value_type, 0)?;
+                if key == "general.alignment" {
+                    // Validate every `general.alignment` entry so a later valid duplicate
+                    // cannot mask an earlier invalid alignment value or wrong metadata type.
+                    parsed_alignment = Some(parse_alignment_value(&value)?);
+                }
+                if metadata.len() == metadata.capacity() {
+                    metadata.try_reserve(1).map_err(|err| {
+                        GgufError::BoundsOverflow(format!(
+                            "GGUF metadata vector growth failed at entry {idx}: {err}"
+                        ))
+                    })?;
+                }
+                metadata_index.try_reserve(1).map_err(|err| {
+                    GgufError::BoundsOverflow(format!(
+                        "GGUF metadata index growth failed at entry {idx}: {err}"
+                    ))
+                })?;
                 metadata_index.insert(key.clone(), idx);
                 metadata.push((key, value));
             }
@@ -144,16 +172,38 @@ impl GgufFile {
                 "tensor info",
             )?;
             let tensor_cap = tensor_count.min(MAX_PREALLOC_ENTRIES);
-            let mut tensors = Vec::with_capacity(tensor_cap);
-            let mut tensor_index = HashMap::with_capacity(tensor_cap);
+            let mut tensors = Vec::new();
+            tensors.try_reserve(tensor_cap).map_err(|err| {
+                GgufError::BoundsOverflow(format!(
+                    "GGUF tensor directory allocation failed (capacity {tensor_cap}): {err}"
+                ))
+            })?;
+            let mut tensor_index = HashMap::new();
+            tensor_index.try_reserve(tensor_cap).map_err(|err| {
+                GgufError::BoundsOverflow(format!(
+                    "GGUF tensor index allocation failed (capacity {tensor_cap}): {err}"
+                ))
+            })?;
             for idx in 0..tensor_count {
                 let info = TensorInfo::parse_cursor(&mut cursor)?;
+                if tensors.len() == tensors.capacity() {
+                    tensors.try_reserve(1).map_err(|err| {
+                        GgufError::BoundsOverflow(format!(
+                            "GGUF tensor directory growth failed at entry {idx}: {err}"
+                        ))
+                    })?;
+                }
+                tensor_index.try_reserve(1).map_err(|err| {
+                    GgufError::BoundsOverflow(format!(
+                        "GGUF tensor index growth failed at entry {idx}: {err}"
+                    ))
+                })?;
                 tensor_index.insert(info.name.clone(), idx);
                 tensors.push(info);
             }
 
             let header_end_offset = cursor.pos();
-            let alignment = extract_alignment(&metadata, &metadata_index)?;
+            let alignment = parsed_alignment.unwrap_or(DEFAULT_ALIGNMENT);
             let tensor_data_start = align_up(header_end_offset, alignment)? as u64;
 
             (
@@ -372,16 +422,7 @@ fn checked_count(
     Ok(count)
 }
 
-fn extract_alignment(
-    metadata: &[(String, GgufValue)],
-    metadata_index: &HashMap<String, usize>,
-) -> Result<usize> {
-    let Some((_, value)) = metadata_index
-        .get("general.alignment")
-        .and_then(|&idx| metadata.get(idx))
-    else {
-        return Ok(DEFAULT_ALIGNMENT);
-    };
+fn parse_alignment_value(value: &GgufValue) -> Result<usize> {
     let alignment = match value {
         GgufValue::Uint8(v) => usize::from(*v),
         GgufValue::Uint16(v) => usize::from(*v),

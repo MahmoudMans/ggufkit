@@ -188,8 +188,22 @@ impl GgufValue {
                          but only {remaining} bytes remain"
                     )));
                 }
-                let mut items = Vec::with_capacity(count.min(MAX_ARRAY_PREALLOC));
+                let mut items = Vec::new();
+                items
+                    .try_reserve(count.min(MAX_ARRAY_PREALLOC))
+                    .map_err(|err| {
+                        GgufError::BoundsOverflow(format!(
+                            "GGUF array allocation failed for {count} x {elem_type}: {err}"
+                        ))
+                    })?;
                 for _ in 0..count {
+                    if items.len() == items.capacity() {
+                        items.try_reserve(1).map_err(|err| {
+                            GgufError::BoundsOverflow(format!(
+                                "GGUF array allocation failed while growing to {count} x {elem_type}: {err}"
+                            ))
+                        })?;
+                    }
                     items.push(Self::parse_cursor(cursor, elem_type, depth + 1)?);
                 }
                 Ok(Self::Array(items))

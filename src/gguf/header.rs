@@ -96,7 +96,7 @@ impl<'a> ByteCursor<'a> {
 
     /// Reads a length-prefixed UTF-8 `GgufString` (`[len: u64][utf8_bytes]`).
     ///
-    /// Bounds-checks `len` against the remaining bytes before allocating.
+    /// Bounds-checks `len` against the remaining bytes and uses fallible allocation.
     pub(crate) fn read_gguf_string(&mut self) -> Result<String> {
         let len_u64 = self.read_u64()?;
         let len = usize::try_from(len_u64).map_err(|_| {
@@ -104,7 +104,15 @@ impl<'a> ByteCursor<'a> {
         })?;
         let bytes = self.read_bytes(len)?;
         let s = std::str::from_utf8(bytes).map_err(|_| GgufError::InvalidUtf8)?;
-        Ok(s.to_owned())
+        let mut out = String::new();
+        out.try_reserve_exact(bytes.len()).map_err(|err| {
+            GgufError::BoundsOverflow(format!(
+                "GGUF string allocation failed ({} bytes): {err}",
+                bytes.len()
+            ))
+        })?;
+        out.push_str(s);
+        Ok(out)
     }
 }
 
