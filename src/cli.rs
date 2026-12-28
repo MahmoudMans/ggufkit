@@ -36,13 +36,13 @@ pub enum Commands {
         /// Path to the `.gguf` model file.
         model: PathBuf,
         /// Override host RAM (or target VRAM) capacity in GiB.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         ram_gb: Option<f64>,
         /// Safe usable percentage of total RAM (default: 75% on macOS).
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         headroom_pct: Option<f64>,
         /// Optional memory bandwidth in GB/s for theoretical decode ceiling estimate.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         bandwidth_gbs: Option<f64>,
         /// Emit machine-readable JSON output.
         #[arg(long)]
@@ -80,17 +80,17 @@ pub enum Commands {
         /// Context window length (KV-cache capacity).
         #[arg(long, default_value_t = 2048)]
         ctx_size: usize,
-        /// Sampling temperature (`0.0` enables greedy decoding).
-        #[arg(long, default_value_t = 0.0)]
+        /// Sampling temperature (`<= 0.0` enables greedy decoding).
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
         temp: f32,
         /// Top-K sampling cutoff.
         #[arg(long, default_value_t = 40)]
         top_k: usize,
         /// Top-P nucleus sampling threshold.
-        #[arg(long, default_value_t = 0.9)]
+        #[arg(long, default_value_t = 0.9, allow_hyphen_values = true)]
         top_p: f32,
         /// Repetition penalty factor.
-        #[arg(long, default_value_t = 1.1)]
+        #[arg(long, default_value_t = 1.1, allow_hyphen_values = true)]
         repeat_penalty: f32,
         /// Trailing token window length for repetition penalty (`0` disables penalty).
         #[arg(long, default_value_t = 64)]
@@ -262,9 +262,14 @@ pub fn execute_bench(
             "threads list must not be empty".to_string(),
         ));
     }
-    if let Some(&bad) = options.threads.iter().find(|&&t| t == 0) {
+    if let Some(&bad) = options
+        .threads
+        .iter()
+        .find(|&&t| t == 0 || t > ops::MAX_THREADS)
+    {
         return Err(GgufError::InvalidArgument(format!(
-            "threads must be greater than 0, got {bad}"
+            "threads must be in 1..={}, got {bad}",
+            ops::MAX_THREADS
         )));
     }
 
@@ -287,14 +292,26 @@ pub fn execute_bench(
         .clamp(1, 16)
         .min(max_ctx.saturating_sub(1).max(1));
     let decode_tokens = options.tokens.min(max_ctx.saturating_sub(prefill_tokens));
-    let ctx_len = (prefill_tokens + decode_tokens).max(1);
+    let ctx_len = prefill_tokens.saturating_add(decode_tokens).max(1);
 
     let mut kv_cache = model.new_kv_cache(ctx_len)?;
     let mut scratch = model.new_scratch(ctx_len)?;
-    let x: Vec<f32> = (0..ne0)
-        .map(|i| (((i.wrapping_mul(31)) % 97) as f32 - 48.0) * 0.01)
-        .collect();
-    let mut y = vec![0.0_f32; ne1];
+    let mut x = Vec::new();
+    x.try_reserve_exact(ne0).map_err(|err| {
+        GgufError::BoundsOverflow(format!(
+            "bench input vector allocation failed ({ne0} f32 elements): {err}"
+        ))
+    })?;
+    for i in 0..ne0 {
+        x.push((((i.wrapping_mul(31)) % 97) as f32 - 48.0) * 0.01);
+    }
+    let mut y = Vec::new();
+    y.try_reserve_exact(ne1).map_err(|err| {
+        GgufError::BoundsOverflow(format!(
+            "bench output vector allocation failed ({ne1} f32 elements): {err}"
+        ))
+    })?;
+    y.resize(ne1, 0.0_f32);
 
     let mut results = Vec::with_capacity(options.threads.len());
     for &num_threads in &options.threads {
@@ -460,10 +477,13 @@ pub fn execute_run(
             "ctx_size must be greater than 0".to_string(),
         ));
     }
-    if options.threads == Some(0) {
-        return Err(GgufError::InvalidArgument(
-            "threads must be greater than 0".to_string(),
-        ));
+    if let Some(num_threads) = options.threads {
+        if num_threads == 0 || num_threads > ops::MAX_THREADS {
+            return Err(GgufError::InvalidArgument(format!(
+                "threads must be in 1..={}, got {num_threads}",
+                ops::MAX_THREADS
+            )));
+        }
     }
 
     let sampler_cfg = SamplerConfig {
@@ -515,7 +535,16 @@ pub fn execute_run(
         None => None,
     };
 
-    let mut recent_tokens = Vec::with_capacity(effective_ctx);
+    let recent_cap = prompt_tokens
+        .len()
+        .saturating_add(options.max_tokens)
+        .min(effective_ctx);
+    let mut recent_tokens = Vec::new();
+    recent_tokens.try_reserve_exact(recent_cap).map_err(|err| {
+        GgufError::BoundsOverflow(format!(
+            "recent_tokens buffer allocation failed (capacity {recent_cap}): {err}"
+        ))
+    })?;
     let mut pos = 0usize;
     let mut stopped_in_prefill = false;
 
