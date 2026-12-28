@@ -785,8 +785,7 @@ mod neon {
         vcvtq_f32_s32, vcvtq_f32_u32, vdupq_n_f64, vdupq_n_s8, vdupq_n_u8, vfmaq_f64,
         vget_high_s16, vget_high_s8, vget_high_u16, vget_high_u8, vget_low_f32, vget_low_s16,
         vget_low_s8, vget_low_u16, vget_low_u8, vld1q_f32, vld1q_s8, vld1q_u8, vmovl_s16, vmovl_s8,
-        vmovl_u16, vmovl_u8, vmulq_f64, vreinterpretq_f32_u8, vreinterpretq_s8_u8, vshrq_n_u8,
-        vsubq_f64, vsubq_s8,
+        vmovl_u16, vmovl_u8, vmulq_f64, vreinterpretq_s8_u8, vshrq_n_u8, vsubq_f64, vsubq_s8,
     };
 
     use super::{
@@ -882,6 +881,8 @@ mod neon {
 
     #[cfg(target_endian = "little")]
     pub(super) fn vec_dot_f32_neon(weights_row: &[u8], x: &[f32]) -> f32 {
+        use std::arch::aarch64::vreinterpretq_f32_u8;
+
         let n = x.len();
         debug_assert_eq!(weights_row.len(), n * 4);
         let simd_n = n & !3;
@@ -1519,7 +1520,7 @@ mod tests {
         ));
     }
 
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn aarch64_neon_dot_kernels_match_scalar_across_lengths_and_edges() {
         let make_vec = |len: usize, seed: usize| -> Vec<f32> {
@@ -1527,53 +1528,82 @@ mod tests {
                 .map(|i| (((i.wrapping_mul(53).wrapping_add(seed)) % 199) as f32 - 99.0) * 0.025)
                 .collect()
         };
+        let assert_rel_close = |got: f32, want: f32, label: &str| {
+            let tol = 1e-6_f64 * f64::from(want).abs().max(1e-30);
+            assert!(
+                (f64::from(got) - f64::from(want)).abs() <= tol,
+                "{label}: got={got:e} want={want:e} (tol={tol:e})"
+            );
+        };
+        let with_misalign = |raw: &[u8], misalign: usize| -> Vec<u8> {
+            let mut buf = vec![0x5Au8; misalign + raw.len() + 3];
+            buf[misalign..misalign + raw.len()].copy_from_slice(raw);
+            buf
+        };
 
-        // 1. F32 across tail and multi-block lengths
-        for len in [1usize, 3, 5, 32, 37, 64, 96, 128, 256, 1024] {
+        // 1. F32 across tail and multi-block lengths (32..=1024) + misaligned slices
+        #[cfg(target_endian = "little")]
+        for len in [1usize, 3, 5, 32, 37, 64, 96, 128, 256, 512, 768, 1024] {
             let w = make_vec(len, 17);
             let x = make_vec(len, 73);
             let raw = quantize_row_f32(&w);
-            let got = neon::vec_dot_f32_neon(&raw, &x);
             let want = vec_dot_f32_scalar(&raw, &x);
-            assert!(
-                (f64::from(got) - f64::from(want)).abs() < 1e-4,
-                "F32 NEON len={len}: got={got} want={want}"
-            );
+            for misalign in 0..4usize {
+                let padded = with_misalign(&raw, misalign);
+                let got = neon::vec_dot_f32_neon(&padded[misalign..misalign + raw.len()], &x);
+                assert_rel_close(
+                    got,
+                    want,
+                    &format!("F32 NEON len={len} misalign={misalign}"),
+                );
+            }
         }
 
-        // 2. Q8_0 and Q4_0 across 32..1024
-        for len in [32usize, 64, 96, 128, 256, 1024] {
+        // 2. Q8_0 and Q4_0 across all audit lengths (32, 64, 96, 128, 256, 512, 768, 1024) + misalign
+        for len in [32usize, 64, 96, 128, 256, 512, 768, 1024] {
             let w = make_vec(len, 41 + len);
             let x = make_vec(len, 109 + len);
 
             let q8 = quantize_row_q8_0(&w).unwrap();
-            let got8 = neon::vec_dot_q8_0_neon(&q8, &x);
             let want8 = vec_dot_q8_0_scalar(&q8, &x);
-            assert!(
-                (f64::from(got8) - f64::from(want8)).abs() < 1e-4,
-                "Q8_0 NEON len={len}: got={got8} want={want8}"
-            );
+            for misalign in 0..4usize {
+                let padded = with_misalign(&q8, misalign);
+                let got8 = neon::vec_dot_q8_0_neon(&padded[misalign..misalign + q8.len()], &x);
+                assert_rel_close(
+                    got8,
+                    want8,
+                    &format!("Q8_0 NEON len={len} misalign={misalign}"),
+                );
+            }
 
             let q4 = quantize_row_q4_0(&w).unwrap();
-            let got4 = neon::vec_dot_q4_0_neon(&q4, &x);
             let want4 = vec_dot_q4_0_scalar(&q4, &x);
-            assert!(
-                (f64::from(got4) - f64::from(want4)).abs() < 1e-4,
-                "Q4_0 NEON len={len}: got={got4} want={want4}"
-            );
+            for misalign in 0..4usize {
+                let padded = with_misalign(&q4, misalign);
+                let got4 = neon::vec_dot_q4_0_neon(&padded[misalign..misalign + q4.len()], &x);
+                assert_rel_close(
+                    got4,
+                    want4,
+                    &format!("Q4_0 NEON len={len} misalign={misalign}"),
+                );
+            }
         }
 
-        // 3. Q4_K across 256 and 1024
-        for len in [256usize, 1024] {
+        // 3. Q4_K across all super-block audit lengths (256, 512, 768, 1024) + misalign
+        for len in [256usize, 512, 768, 1024] {
             let w = make_vec(len, 311 + len);
             let x = make_vec(len, 503 + len);
             let q4k = quantize_row_q4_k(&w).unwrap();
-            let got = neon::vec_dot_q4_k_neon(&q4k, &x);
             let want = vec_dot_q4_k_scalar(&q4k, &x);
-            assert!(
-                (f64::from(got) - f64::from(want)).abs() < 1e-4,
-                "Q4_K NEON len={len}: got={got} want={want}"
-            );
+            for misalign in 0..4usize {
+                let padded = with_misalign(&q4k, misalign);
+                let got = neon::vec_dot_q4_k_neon(&padded[misalign..misalign + q4k.len()], &x);
+                assert_rel_close(
+                    got,
+                    want,
+                    &format!("Q4_K NEON len={len} misalign={misalign}"),
+                );
+            }
         }
 
         // 4. Edge cases: negative scale, subnormal f16 scale, i8::MIN, zero block, cancellation
@@ -1587,11 +1617,10 @@ mod tests {
             };
         }
         let x32 = make_vec(32, 9001);
-        assert!(
-            (f64::from(neon::vec_dot_q8_0_neon(&q8_edge, &x32))
-                - f64::from(vec_dot_q8_0_scalar(&q8_edge, &x32)))
-            .abs()
-                < 1e-4
+        assert_rel_close(
+            neon::vec_dot_q8_0_neon(&q8_edge, &x32),
+            vec_dot_q8_0_scalar(&q8_edge, &x32),
+            "Q8_0 NEON negative scale + i8::MIN",
         );
 
         let mut q4_sub = [0u8; Q4_0_BLOCK_BYTES];
@@ -1599,28 +1628,28 @@ mod tests {
         for i in 0..16 {
             q4_sub[2 + i] = (i as u8) | (((15 - i) as u8) << 4);
         }
-        assert!(
-            (f64::from(neon::vec_dot_q4_0_neon(&q4_sub, &x32))
-                - f64::from(vec_dot_q4_0_scalar(&q4_sub, &x32)))
-            .abs()
-                < 1e-4
-        );
+        let got_q4_sub = neon::vec_dot_q4_0_neon(&q4_sub, &x32);
+        let want_q4_sub = vec_dot_q4_0_scalar(&q4_sub, &x32);
+        assert!(got_q4_sub != 0.0 && want_q4_sub != 0.0);
+        assert_rel_close(got_q4_sub, want_q4_sub, "Q4_0 NEON subnormal scale");
 
         // Intra-block cancellation in F32 & Q4_0 NEON
         let mut x_cancel = [0.1_f32; 32];
         x_cancel[0] = 1e6;
         x_cancel[31] = -1e6;
-        let f32_ones = quantize_row_f32(&[1.0_f32; 32]);
-        assert!((f64::from(neon::vec_dot_f32_neon(&f32_ones, &x_cancel)) - 3.0).abs() < 1e-4);
+        #[cfg(target_endian = "little")]
+        {
+            let f32_ones = quantize_row_f32(&[1.0_f32; 32]);
+            assert!((f64::from(neon::vec_dot_f32_neon(&f32_ones, &x_cancel)) - 3.0).abs() < 1e-4);
+        }
         let q4_ones = quantize_row_q4_0(&[1.0_f32; 32]).unwrap();
-        assert!(
-            (f64::from(neon::vec_dot_q4_0_neon(&q4_ones, &x_cancel))
-                - f64::from(vec_dot_q4_0_scalar(&q4_ones, &x_cancel)))
-            .abs()
-                < 1e-4
+        assert_rel_close(
+            neon::vec_dot_q4_0_neon(&q4_ones, &x_cancel),
+            vec_dot_q4_0_scalar(&q4_ones, &x_cancel),
+            "Q4_0 NEON intra-block cancellation",
         );
 
-        // Q4_K zero-weight cancellation under large activation
+        // Q4_K zero-weight cancellation + subnormal & negative scale NEON-vs-scalar parity
         let mut quants = [0u8; QK_K];
         quants.fill(4);
         let q4k_zero = encode_q4_k_block(
@@ -1630,7 +1659,38 @@ mod tests {
             &[40; 8],
             &quants,
         );
-        let x256 = [1e6_f32; QK_K];
-        assert!(neon::vec_dot_q4_k_neon(&q4k_zero, &x256).abs() < 1e-4);
+        let x256_big = [1e6_f32; QK_K];
+        assert!(neon::vec_dot_q4_k_neon(&q4k_zero, &x256_big).abs() < 1e-4);
+
+        let x256 = make_vec(QK_K, 4242);
+        for (i, q) in quants.iter_mut().enumerate() {
+            *q = ((i * 5 + 1) % 16) as u8;
+        }
+        for (d_bits, dmin_bits) in [
+            (0x0001u16, 0x8001u16),
+            (0xB400, 0x3800),
+            (0x7BFF, 0x0001),
+            (0x0000, 0x8000),
+        ] {
+            let blk = encode_q4_k_block(
+                f16::from_bits(d_bits),
+                f16::from_bits(dmin_bits),
+                &[5, 19, 37, 58, 11, 29, 46, 62],
+                &[61, 43, 25, 13, 54, 38, 21, 7],
+                &quants,
+            );
+            let got = neon::vec_dot_q4_k_neon(&blk, &x256);
+            let want = vec_dot_q4_k_scalar(&blk, &x256);
+            if d_bits == 0x0000 && dmin_bits == 0x8000 {
+                assert_eq!(got, 0.0);
+                assert_eq!(want, 0.0);
+            } else {
+                assert_rel_close(
+                    got,
+                    want,
+                    &format!("Q4_K NEON edge d=0x{d_bits:04X} dmin=0x{dmin_bits:04X}"),
+                );
+            }
+        }
     }
 }
