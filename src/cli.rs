@@ -92,6 +92,9 @@ pub enum Commands {
         /// Repetition penalty factor.
         #[arg(long, default_value_t = 1.1)]
         repeat_penalty: f32,
+        /// Trailing token window length for repetition penalty (`0` disables penalty).
+        #[arg(long, default_value_t = 64)]
+        repeat_last_n: usize,
         /// Deterministic RNG seed for `ChaCha8Rng`.
         #[arg(long, default_value_t = 42)]
         seed: u64,
@@ -141,10 +144,29 @@ pub struct RunOptions {
     pub top_p: f32,
     /// Repetition penalty factor (`1.0` disables repetition penalty).
     pub repeat_penalty: f32,
+    /// Trailing token window length for repetition penalty (`0` disables penalty).
+    pub repeat_last_n: usize,
     /// Deterministic RNG seed for `ChaCha8Rng`.
     pub seed: u64,
     /// Optional worker thread count for rayon thread pool execution.
     pub threads: Option<usize>,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            prompt: String::new(),
+            max_tokens: 128,
+            ctx_size: 2048,
+            temp: 0.0,
+            top_k: 40,
+            top_p: 0.9,
+            repeat_penalty: 1.1,
+            repeat_last_n: 64,
+            seed: 42,
+            threads: None,
+        }
+    }
 }
 
 /// Reason why autoregressive token generation stopped.
@@ -449,7 +471,7 @@ pub fn execute_run(
         top_k: options.top_k,
         top_p: options.top_p,
         repeat_penalty: options.repeat_penalty,
-        repeat_last_n: 64,
+        repeat_last_n: options.repeat_last_n,
         seed: options.seed,
     };
     sampler_cfg.validate()?;
@@ -720,6 +742,7 @@ mod tests {
                 top_k,
                 top_p,
                 repeat_penalty,
+                repeat_last_n,
                 seed,
                 threads,
             } => {
@@ -731,6 +754,7 @@ mod tests {
                 assert_eq!(top_k, 40);
                 assert_eq!(top_p, 0.9);
                 assert_eq!(repeat_penalty, 1.1);
+                assert_eq!(repeat_last_n, 64);
                 assert_eq!(seed, 42);
                 assert_eq!(threads, None);
             }
@@ -755,6 +779,8 @@ mod tests {
             "0.95",
             "--repeat-penalty",
             "1.05",
+            "--repeat-last-n",
+            "32",
             "--seed",
             "7",
             "--threads",
@@ -767,6 +793,7 @@ mod tests {
                 max_tokens: 64,
                 ctx_size: 1024,
                 top_k: 20,
+                repeat_last_n: 32,
                 seed: 7,
                 threads: Some(8),
                 ..
@@ -864,6 +891,38 @@ mod tests {
                 &mut out,
             ),
             Err(GgufError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn run_options_default_matches_cli_spec_defaults() {
+        let opts = RunOptions::default();
+        assert_eq!(opts.max_tokens, 128);
+        assert_eq!(opts.ctx_size, 2048);
+        assert_eq!(opts.temp, 0.0);
+        assert_eq!(opts.top_k, 40);
+        assert_eq!(opts.top_p, 0.9);
+        assert_eq!(opts.repeat_penalty, 1.1);
+        assert_eq!(opts.repeat_last_n, 64);
+        assert_eq!(opts.seed, 42);
+        assert_eq!(opts.threads, None);
+
+        let zero_window = Cli::try_parse_from([
+            "ggufkit",
+            "run",
+            "m.gguf",
+            "--prompt",
+            "hi",
+            "--repeat-last-n",
+            "0",
+        ])
+        .expect("--repeat-last-n 0 should parse");
+        assert!(matches!(
+            zero_window.command,
+            Commands::Run {
+                repeat_last_n: 0,
+                ..
+            }
         ));
     }
 }

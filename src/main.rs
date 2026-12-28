@@ -133,6 +133,7 @@ fn run(cli: Cli) -> Result<bool> {
             top_k,
             top_p,
             repeat_penalty,
+            repeat_last_n,
             seed,
             threads,
         } => {
@@ -145,6 +146,7 @@ fn run(cli: Cli) -> Result<bool> {
                 top_k,
                 top_p,
                 repeat_penalty,
+                repeat_last_n,
                 seed,
                 threads,
             };

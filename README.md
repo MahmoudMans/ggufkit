@@ -92,6 +92,7 @@ ggufkit run model.gguf \
   --top-k 40 \
   --top-p 0.9 \
   --repeat-penalty 1.1 \
+  --repeat-last-n 64 \
   --seed 42 \
   --threads 8
 ```
