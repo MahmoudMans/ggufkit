@@ -18,7 +18,7 @@ Single status tracker for `ggufkit` across Bootstrap, Milestones M1–M7 (per `S
 - [x] **M4 — Quantization & Math Kernels**: `quant.rs` (F32, F16, Q8_0, Q4_0 + Q4_K) + `ops.rs` (`matvec`, `rmsnorm`, `rope`, `softmax`, `silu`) + `tests/quant_accuracy.rs`. Matches `f64` reference within `< 1e-4`.
 - [x] **M5 — Llama / Qwen2 Forward Pass + KV-Cache**: `model/{config,kv_cache,llama}.rs`, `sampler.rs`, `tests/forward_pass.rs`. Tiny 2-layer synthetic model passes `f64` logits and KV-cache incremental equivalence tests.
 - [x] **M6 — Embedded BPE Tokenizer & `run`**: `tokenizer.rs` (SentencePiece + GPT-2/Qwen byte BPE + `StreamingDecoder`), `run` & `tokenize` streaming CLI with graceful `SIGINT`, `tests/tokenizer_and_run.rs`, `Q4_K` integration. Generates deterministic streaming output on Llama and Qwen2 GGUFs.
-- [ ] **M7 — Parallel Optimization, NEON & Benchmarks**: `rayon` row parallelism, optional `aarch64` NEON dot kernel, `bench` CLI, `benches/kernels_bench.rs`, `README.md`.
+- [x] **M7 — Parallel Optimization, NEON & Benchmarks**: `rayon` row parallelism (`MATVEC_PAR_THRESHOLD = 64`), `aarch64` NEON `float64x2_t` FMA dot kernels verified against scalar, `bench` CLI (`--threads 1,4,8`), full Criterion `benches/kernels_bench.rs`, and `README.md`.
 
 ## Hardening Rounds (1–5)
 - [ ] **Round 1 — Spec Compliance & Full E2E Matrix** (`tests/round1_spec_matrix.rs`)
