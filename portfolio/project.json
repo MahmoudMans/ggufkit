@@ -1,0 +1,428 @@
+{
+  "schemaVersion": "1.0",
+  "slug": "ggufkit",
+  "title": "ggufkit",
+  "tagline": "Zero-copy GGUF inspector, memory calculator, and pure-Rust inference engine",
+  "projectType": [
+    "cli-tool",
+    "tui-app",
+    "ai-ml-engine",
+    "rust-library"
+  ],
+  "category": "AI Systems / Developer Tool",
+  "status": "Production",
+  "role": "Solo Systems & AI Engineer",
+  "summary": "ggufkit is a single 2.23 MiB pure-Rust CLI, 3-tab ratatui TUI, and library for zero-copy GGUF v2/v3 inspection, exact u128 RAM and KV-cache fit calculation, structural/SHA-256 verification, and local CPU LLM inference—with zero Ollama, llama.cpp, or Python dependencies. It opens 41.89 GiB 70B GGUF layouts in 7.29 ms via zero-copy mmap without faulting weight payload pages into RAM and runs Llama and Qwen2 models directly from memory-mapped Q4_0, Q8_0, Q4_K, F16, and F32 tensors using aarch64 NEON float64x2_t FMA kernels, isolated Rayon thread pools, embedded dual-mode BPE tokenizers, and a zero-allocation hot loop.",
+  "tags": [
+    "rust",
+    "gguf",
+    "llm-inference",
+    "quantization",
+    "tui",
+    "ratatui",
+    "aarch64-neon",
+    "zero-copy",
+    "cli",
+    "systems-programming"
+  ],
+  "platforms": [
+    "macOS",
+    "Linux",
+    "CLI",
+    "TUI"
+  ],
+  "capabilities": {
+    "responsive": false,
+    "themes": [
+      "dark"
+    ],
+    "multiRole": false,
+    "roles": []
+  },
+  "techStack": {
+    "all": [
+      "Rust (Edition 2021)",
+      "GGUF v2/v3",
+      "GGML Quantization (F32/F16/Q8_0/Q4_0/Q4_K)",
+      "aarch64 NEON (float64x2_t FMA)",
+      "rayon",
+      "half",
+      "rand",
+      "rand_chacha",
+      "ratatui",
+      "crossterm",
+      "clap",
+      "memmap2",
+      "sysinfo",
+      "serde",
+      "serde_json",
+      "sha2",
+      "hex",
+      "thiserror",
+      "Criterion",
+      "tempfile",
+      "approx"
+    ],
+    "grouped": {
+      "languages": [
+        "Rust (Edition 2021)"
+      ],
+      "ai": [
+        "GGUF v2/v3",
+        "GGML Quantization (F32/F16/Q8_0/Q4_0/Q4_K)",
+        "aarch64 NEON (float64x2_t FMA)",
+        "rayon",
+        "half",
+        "rand",
+        "rand_chacha"
+      ],
+      "tools": [
+        "ratatui",
+        "crossterm",
+        "clap",
+        "memmap2",
+        "sysinfo",
+        "serde",
+        "serde_json",
+        "sha2",
+        "hex",
+        "thiserror"
+      ],
+      "testing": [
+        "Criterion",
+        "tempfile",
+        "approx"
+      ]
+    }
+  },
+  "brand": {
+    "primaryColor": "#39C5CF",
+    "accentColor": "#3FB950",
+    "backgroundColor": "#0D1117",
+    "fonts": [
+      "SF Mono",
+      "JetBrains Mono",
+      "Menlo",
+      "Monaco",
+      "SF Pro Display",
+      "Inter"
+    ],
+    "logoPath": null
+  },
+  "highlights": [
+    "Sub-50 ms zero-copy 70B GGUF inspection via memmap2 (7.29 ms TUI open+init and 10.88-17.34 ms CLI fit on a 41.89 GiB, 723-tensor sparse Llama-3-70B layout) with exact u128 rational 2k-128k KV-cache fit matrices.",
+    "Pure-Rust CPU transformer inference across F32, F16, Q8_0, split-nibble Q4_0, and 256-element Q4_K super-blocks with aarch64 NEON float64x2_t FMA dot products and isolated Rayon pools (zero C, Ollama, llama.cpp, or Python deps).",
+    "Proven zero-allocation per-token inference hot loop verified by a thread-local counting GlobalAlloc harness over pre-allocated KvCache, ScratchBuffers, stack attention accumulators, and reusable Sampler/StreamingDecoder buffers.",
+    "Embedded dual-mode BPE tokenizers parsed directly from GGUF metadata (SentencePiece llama and byte-level gpt2/qwen2/smollm/llama3 BPE) with lossless multi-byte UTF-8 StreamingDecoder buffering.",
+    "Defense-in-depth binary and terminal safety: 0 production .unwrap()/.expect()/panic!() calls, non-blocking stat/fstat FIFO guards, bounded parser pre-allocations, sorted-sweep overlap + streaming SHA-256 verification, and ANSI/C1/BiDi TUI sanitization.",
+    "5-round adversarial hardening and release sign-off: 175/175 offline tests across 12 integration test crates + unit tests, 10 Criterion benchmarks, 11 ADRs, 78 commits, and 0 clippy/rustdoc warnings in a 2.23 MiB release binary."
+  ],
+  "links": {
+    "live": "",
+    "repo": "https://github.com/MahmoudMans/ggufkit",
+    "docs": "https://github.com/MahmoudMans/ggufkit#readme",
+    "demoVideo": ""
+  },
+  "seo": {
+    "title": "ggufkit — Zero-Copy GGUF Inspector, Memory-Fit Calculator & Pure-Rust LLM Inference Engine",
+    "description": "Explore ggufkit: a pure-Rust CLI and 3-tab ratatui TUI for sub-50 ms 70B GGUF inspection, exact u128 KV-cache RAM sizing, integrity verification, and NEON-accelerated Llama/Qwen2 CPU inference.",
+    "keywords": [
+      "ggufkit",
+      "GGUF",
+      "Rust LLM inference",
+      "GGML quantization",
+      "Q4_K",
+      "Q4_0",
+      "Q8_0",
+      "aarch64 NEON",
+      "ratatui TUI",
+      "KV-cache memory calculator",
+      "zero-copy mmap",
+      "pure-Rust transformer"
+    ]
+  },
+  "coverImage": "assets/cover.png",
+  "metrics": {
+    "cliSubcommands": 6,
+    "tuiTabs": 3,
+    "supportedGgmlInspectionTypes": 29,
+    "inferenceQuantFormats": 5,
+    "automatedTests": 175,
+    "unitTests": 84,
+    "integrationTests": 91,
+    "integrationTestCrates": 12,
+    "criterionBenchmarks": 10,
+    "hardeningRounds": 5,
+    "architectureDecisionRecords": 11,
+    "gitCommits": 78,
+    "productionUnwrapsOrPanics": 0,
+    "releaseBinarySizeMB": 2.34,
+    "releaseBinarySizeMiB": 2.23,
+    "releaseBinarySizeBytes": 2335488,
+    "rustSourceFiles": 20,
+    "rustSourceLines": 14341,
+    "rustTestLines": 14153,
+    "directRuntimeDependencies": 14,
+    "externalCOrPythonDependencies": 0,
+    "localAppleSiliconMeasurement": {
+      "label": "Real local open-weight model measurement on Apple Silicon (not synthetic cloud telemetry)",
+      "model": "SmolLM2-135M-Instruct-Q8_0.gguf (134.52M params, 136.40 MiB weights, 272 tensors, 30 layers, GQA 9/3)",
+      "hardware": "Apple M4 Max (arm64, 14 logical CPUs, 36 GiB unified memory, aarch64 NEON float64x2_t FMA)",
+      "auditReportSignOffRun": {
+        "source": "AUDIT_REPORT.md Section 4",
+        "runCommand": "ggufkit run SmolLM2-135M-Instruct-Q8_0.gguf --prompt \"Rust is a systems programming language that\" --temp 0.0 --max-tokens 24",
+        "benchCommand": "ggufkit bench SmolLM2-135M-Instruct-Q8_0.gguf --tokens 8 --threads 1,4",
+        "prefillTokPerSec": 63.61,
+        "decodeTokPerSec": 66.93,
+        "bench1Thread": {
+          "matvecGBPerSec": 7.18,
+          "prefillTokPerSec": 45.4,
+          "decodeTokPerSec": 47.85
+        },
+        "bench4Threads": {
+          "matvecGBPerSec": 18.22,
+          "prefillTokPerSec": 92.86,
+          "decodeTokPerSec": 135.54
+        }
+      },
+      "capturedShowcaseRuns": {
+        "source": "Phase 1 live release-binary captures (screenshots 07-10)",
+        "run48Tokens4Threads": {
+          "runCommand": "ggufkit run SmolLM2-135M-Instruct-Q8_0.gguf --prompt \"Rust is a systems programming language that\" --temp 0.0 --max-tokens 48 --threads 4",
+          "wallMs": 590.3,
+          "prefillTokPerSec": 82.24,
+          "decodeTokPerSec": 106.67,
+          "ctxUsed": 56,
+          "ctxMax": 2048
+        },
+        "bench1To8Threads": {
+          "benchCommand": "ggufkit bench SmolLM2-135M-Instruct-Q8_0.gguf --tokens 16 --threads 1,2,4,8",
+          "tensor": "blk.0.ffn_gate.weight [576, 1536] Q8_0 (918.00 KiB)",
+          "matvecScaling1To8": 4.19,
+          "threads1": {
+            "matvecGBPerSec": 7.07,
+            "prefillTokPerSec": 46.17,
+            "decodeTokPerSec": 45.37
+          },
+          "threads2": {
+            "matvecGBPerSec": 13.36,
+            "prefillTokPerSec": 84.99,
+            "decodeTokPerSec": 81.6
+          },
+          "threads4": {
+            "matvecGBPerSec": 19.91,
+            "prefillTokPerSec": 132.61,
+            "decodeTokPerSec": 123.78
+          },
+          "threads8": {
+            "matvecGBPerSec": 29.63,
+            "prefillTokPerSec": 153.87,
+            "decodeTokPerSec": 133.69
+          }
+        },
+        "verifySha256Ms": 323.69,
+        "tokenizeMs": 20.08
+      },
+      "zeroCopy70BSparseLayout": {
+        "fixture": "Llama-3-70B-Q4_K_M sparse GGUF (41.89 GiB logical, 723 tensors, 70.55B params)",
+        "tuiOpenAndInitMs": 7.29,
+        "tuiFrameDrawMs": 0.67,
+        "cliFit64GbMs": 17.34,
+        "cliFit96GbMs": 13.22,
+        "cliFit64GbJsonMs": 10.88,
+        "cliFit96GbJsonMs": 12.54,
+        "cliVerifyStructuralMs": 12.19
+      }
+    }
+  },
+  "extras": {
+    "version": "0.1.0",
+    "license": "MIT OR Apache-2.0",
+    "rustEdition": "2021",
+    "terminalPalette": {
+      "surfaceColor": "#161B22",
+      "borderColor": "#30363D",
+      "textColor": "#E6EDF3",
+      "mutedColor": "#8B949E",
+      "selectionBgColor": "#21262D",
+      "warningColor": "#E3B341",
+      "dangerColor": "#F85149",
+      "ratatuiColorTokens": [
+        "Color::Cyan",
+        "Color::Green",
+        "Color::Yellow",
+        "Color::Red",
+        "Color::DarkGray",
+        "Color::Black",
+        "Color::Reset"
+      ],
+      "renderFontStacks": {
+        "mono": "\"SF Mono\", \"JetBrains Mono\", Menlo, Monaco, ui-monospace, monospace",
+        "display": "-apple-system, BlinkMacSystemFont, \"SF Pro Display\", \"Inter\", system-ui, sans-serif"
+      }
+    },
+    "cliCommands": [
+      {
+        "name": "fit",
+        "purpose": "Exact u128 weight, KV-cache (2k-128k x F16/Q8_0/Q4_0), scratch RAM, and theoretical decode ceiling calculator with --ram-gb, --headroom-pct, --bandwidth-gbs, and --json export."
+      },
+      {
+        "name": "inspect",
+        "purpose": "Interactive 3-tab ratatui GGUF explorer: [1] Overview & Fit, [2] Metadata KV Browser with live search and bounded previews, [3] Tensor Breakdown with sort and layer filtering."
+      },
+      {
+        "name": "verify",
+        "purpose": "Structural alignment, row block divisibility, file bounds, duplicate key/tensor detection, sorted-sweep byte overlap detection, and optional streaming 64 KiB SHA-256 checksums (--sha256, --json)."
+      },
+      {
+        "name": "run",
+        "purpose": "Streaming pure-Rust CPU transformer inference with greedy, temperature, top-K, top-P, deduplicated repetition penalty (--repeat-last-n), ChaCha8Rng seeding, thread-pool control, and POSIX SIGINT handling."
+      },
+      {
+        "name": "tokenize",
+        "purpose": "Embedded GGUF tokenizer debugger printing tokenizer model, vocab/BOS/EOS metadata, token IDs, token types, raw pieces, and decoded UTF-8 round-trip output (--no-bos)."
+      },
+      {
+        "name": "bench",
+        "purpose": "Multi-thread matvec GB/s and prefill/decode tok/s scaling benchmark using isolated rayon::ThreadPool instances (--tokens, --threads 1,4,8)."
+      }
+    ],
+    "quantizationFormats": {
+      "inspectionRecognizedCount": 29,
+      "inspectionRecognized": [
+        "F32",
+        "F16",
+        "Q4_0",
+        "Q4_1",
+        "Q5_0",
+        "Q5_1",
+        "Q8_0",
+        "Q8_1",
+        "Q2_K",
+        "Q3_K",
+        "Q4_K",
+        "Q5_K",
+        "Q6_K",
+        "Q8_K",
+        "IQ2_XXS",
+        "IQ2_XS",
+        "IQ3_XXS",
+        "IQ1_S",
+        "IQ4_NL",
+        "IQ3_S",
+        "IQ2_S",
+        "IQ4_XS",
+        "I8",
+        "I16",
+        "I32",
+        "I64",
+        "F64",
+        "IQ1_M",
+        "BF16"
+      ],
+      "inferenceKernels": [
+        {
+          "name": "F32",
+          "blockElems": 1,
+          "blockBytes": 4,
+          "aarch64Neon": true,
+          "notes": "Little-endian IEEE 754 f32 with float64x2_t FMA (little-endian gated) and scalar f64 fallback"
+        },
+        {
+          "name": "F16",
+          "blockElems": 1,
+          "blockBytes": 2,
+          "aarch64Neon": false,
+          "notes": "Little-endian IEEE 754 f16 decoded via half::f16 with scalar f64 accumulation"
+        },
+        {
+          "name": "Q8_0",
+          "blockElems": 32,
+          "blockBytes": 34,
+          "aarch64Neon": true,
+          "notes": "[d: f16][qs: [i8; 32]] with NEON float64x2_t FMA and subnormal f16 quantize fallback"
+        },
+        {
+          "name": "Q4_0",
+          "blockElems": 32,
+          "blockBytes": 18,
+          "aarch64Neon": true,
+          "notes": "Split-nibble layout (0..16 low nibbles, 16..32 high nibbles) with NEON float64x2_t FMA"
+        },
+        {
+          "name": "Q4_K",
+          "blockElems": 256,
+          "blockBytes": 144,
+          "aarch64Neon": true,
+          "notes": "256-elem super-block with 6-bit packed scales/mins (get_scale_min_k4) and direct f64 FMA avoiding offset cancellation"
+        }
+      ]
+    },
+    "architecturesSupported": {
+      "inspectionFitVerify": "Architecture-agnostic across GGUF v2 and v3 models (including 70B+ mixed-quant checkpoints)",
+      "pureRustInference": [
+        {
+          "architecture": "llama",
+          "ropeMode": "Interleaved (2i, 2i+1)",
+          "features": [
+            "RMSNorm",
+            "Grouped-Query Attention (GQA)",
+            "SwiGLU FFN",
+            "Tied output.weight fallback to token_embd.weight",
+            "Pre-allocated KvCache"
+          ]
+        },
+        {
+          "architecture": "qwen2",
+          "ropeMode": "HalfSplit / NeoX (i, i + head_dim/2)",
+          "features": [
+            "RMSNorm",
+            "Grouped-Query Attention (GQA)",
+            "Optional attn_q/k/v biases",
+            "SwiGLU FFN",
+            "Tied output.weight fallback and padded vocab clamping"
+          ]
+        }
+      ],
+      "embeddedTokenizers": [
+        "SentencePiece score-based BPE (tokenizer.ggml.model = \"llama\") with ▁ spaces and O(1) <0xNN> byte fallback",
+        "Byte-level merge-rank BPE (tokenizer.ggml.model = \"gpt2\") with pure-Rust pre-tokenization for gpt-2/gpt2, smollm/smollm2, qwen2, and llama-bpe/llama3"
+      ]
+    },
+    "hardeningAuditSummary": {
+      "status": "RELEASE-READY — 100% COMPLETE",
+      "rounds": [
+        {
+          "round": 1,
+          "focus": "Spec Compliance & Full E2E Matrix",
+          "testSuite": "tests/round1_spec_matrix.rs",
+          "outcome": "10 defects fixed: exact u128 85% FITS and budget math, centralized dims[0] block checks, duplicate key/tensor verification, TUI gauge parity, and --repeat-last-n CLI flag."
+        },
+        {
+          "round": 2,
+          "focus": "Mathematical & Numerical Precision Audit",
+          "testSuite": "tests/round2_math_audit.rs",
+          "outcome": "5 defects fixed: dyadic headroom_pct decoding, f64 SwiGLU multiplication, subnormal f16 quantization scale preservation, unnormalized Top-P mass cutoffs, and big-endian NEON gating."
+        },
+        {
+          "round": 3,
+          "focus": "Adversarial Fuzzing, Hostile GGUFs & Safety Audit",
+          "testSuite": "tests/round3_fuzz_safety.rs",
+          "outcome": "8 safety defect classes fixed: 0 production .unwrap()/.expect()/panic!(), 4096 pre-alloc cap + try_reserve_exact, stat/fstat FIFO guards, MAX_THREADS=1024 cap, hyphenated float CLI args, and fallible EPIPE-safe stdout writes."
+        },
+        {
+          "round": 4,
+          "focus": "TUI Stress, Tokenizer Torture, 70B Latency & Concurrency",
+          "testSuite": "tests/round4_tui_tok_perf.rs",
+          "outcome": "4 subsystem fixes/optimizations: ANSI/C1/BiDi TUI sanitization, StreamingDecoder leading-space & add_eos_token fidelity, zero per-tensor String allocs in fit/tui, and Criterion iter_batched_ref."
+        },
+        {
+          "round": 5,
+          "focus": "Clean-Room 3-Way Parallel Release Audit & Sign-Off",
+          "testSuite": "tests/round5_release_audit.rs",
+          "outcome": "Reviewers A & B passed with 0 defects; Reviewer C caught rustdoc private intra-doc link, missing LICENSE-MIT/LICENSE-APACHE files, and headroom help text—all resolved with 0 warnings across clippy, rustdoc, 175 tests, and 10 benches."
+        }
+      ]
+    }
+  }
+}
