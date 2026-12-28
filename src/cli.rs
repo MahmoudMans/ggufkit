@@ -38,7 +38,7 @@ pub enum Commands {
         /// Override host RAM (or target VRAM) capacity in GiB.
         #[arg(long, allow_hyphen_values = true)]
         ram_gb: Option<f64>,
-        /// Safe usable percentage of total RAM (default: 75% on macOS).
+        /// Safe usable percentage of total RAM (default: 75% on macOS, 80% on other platforms).
         #[arg(long, allow_hyphen_values = true)]
         headroom_pct: Option<f64>,
         /// Optional memory bandwidth in GB/s for theoretical decode ceiling estimate.
